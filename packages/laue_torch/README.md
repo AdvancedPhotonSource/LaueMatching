@@ -35,7 +35,23 @@ analytic gradients through every step of the forward map.
 - **Real-data adapter**: reads LaueMatching post-processed H5 output
   and runs the per-voxel ODF refinement with one function call.
 
-## Quick start
+## Realistic pattern simulator
+
+`laue_torch.simulate` turns a config file (orientations with spread, bending and
+strain; white or pink spectrum; detector PSF, background and noise) into
+detector frames with ground-truth spot tables:
+
+```bash
+laue-simulate --example 34ide -o config.yaml   # or reflection, transmission_pink
+laue-simulate config.yaml -o frame.h5
+```
+
+Frames are written as `image[row, col]`. The model is physics-based; against
+measured data only spot positions have been checked (one APS 34-ID-E frame), not
+intensities. Full guide:
+[`docs/laue-simulate.md`](https://github.com/AdvancedPhotonSource/LaueMatching/blob/main/docs/laue-simulate.md).
+
+## Quick start (differentiable model)
 
 ```python
 import torch

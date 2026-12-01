@@ -28,6 +28,8 @@ dependencies = [
     # coded_aperture/baseline_twostage.py imports scipy.optimize.nnls at module
     # level, so scipy is not optional once coded_aperture ships.
     "scipy>=1.7",
+    # laue_torch.simulate configs
+    "PyYAML>=5.4",
     # --- Sibling MIDAS packages. Do NOT re-implement these primitives. ---
     # 0.11.0 floor is what the symmetry contract test was verified against.
     # The torch dispatch this relies on landed in 0.5.0, but only 0.11.0 has
@@ -36,7 +38,8 @@ dependencies = [
     "midas-stress>=0.11.0",   # symmetry-reduced misorientation (RADIANS ->
                               # laue_torch.symmetry converts to degrees),
                               # axis_angle_to_orient_mat, quat_to_orient_mat
-    "midas-hkls>=0.9.0",      # Lattice, SpaceGroup, hkl_gen, X-ray absorption
+    "midas-hkls>=0.17.1",     # Lattice, SpaceGroup, structure factors, absorption,
+                              # anomalous terms, corrections.polarization_factor
     "midas-invert>=0.1.1",    # Laplace uncertainty, fit/relative_l2_loss
 ]
 
@@ -46,6 +49,7 @@ dev = ["pytest>=7.0", "matplotlib>=3.5"]
 
 [project.scripts]
 laue-torch = "laue_torch.cli:main"
+laue-simulate = "laue_torch.simulate.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/AdvancedPhotonSource/LaueMatching"
@@ -61,6 +65,7 @@ packages = [
     "laue_torch.coded_aperture",
     "laue_torch.jointfit",
     "laue_torch.realdata",
+    "laue_torch.simulate",
 ]
 
 [tool.pytest.ini_options]

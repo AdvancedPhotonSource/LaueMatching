@@ -16,6 +16,7 @@ from torch import Tensor, nn
 
 from .geometry import (
     HC_KEV_NM,
+    project_to_detector,
     reciprocal_matrix,
     rodrigues_to_matrix,
     quat_to_matrix,
@@ -282,36 +283,12 @@ class LaueForwardModel(nn.Module):
         kf[..., 1] = -2 * dot * qhat[..., 1]
         kf[..., 2] = 1.0 - 2 * dot * qhat[..., 2]
 
-        # Rotate into detector frame: xyz = R^T · kf.
-        xyz = torch.einsum("ji,ghj->ghi", R_mat, kf)        # (G, H, 3)
-
-        z = xyz[..., 2]
-        # Clamp z to a strictly-positive floor to keep the projection finite
-        # even when a spot is in back-scatter geometry. The mask below drives
-        # any such contribution to zero.
-        z_pos = z.clamp_min(1e-9)
-        if source_xyz is None:
-            scale = P[2] / z_pos                           # (G, H)
-            proj_x = xyz[..., 0] * scale - P[0]
-            proj_y = xyz[..., 1] * scale - P[1]
-        else:
-            # General source: ray r(t) = source + t·kf (lab), expressed in the
-            # detector frame as r_det(t) = R^T·source + t·xyz.  Intersect the
-            # detector plane (z_det = P[2]):
-            #   t = (P[2] − s_det[2]) / xyz[2]
-            #   proj_xy = s_det[0:2] + t·xyz[0:2] − P[0:2]
-            # With source = 0 this reduces algebraically to the historical
-            # path; we keep the branch separate so the source-None case is
-            # bit-identical to v2.1.
-            s_det = torch.einsum("ji,j->i", R_mat, source_xyz)
-            t_param = (P[2] - s_det[2]) / z_pos
-            proj_x = s_det[0] + t_param * xyz[..., 0] - P[0]
-            proj_y = s_det[1] + t_param * xyz[..., 1] - P[1]
-
+        # Rays from the source to the detector plane (shared with
+        # laue_torch.simulate). z is the detector-frame normal component; the
+        # mask below drives back-scatter contributions (z <= 0) to zero.
         Nx, Ny = self.n_pix
-        dx, dy = self.px_size
-        px = proj_x / dx + 0.5 * (Nx - 1)
-        py = proj_y / dy + 0.5 * (Ny - 1)
+        px, py, z, _ = project_to_detector(
+            kf, R_mat, P, self.px_size, self.n_pix, source_xyz)
 
         sin_theta = -qhat[..., 2]
         sin_theta_safe = sin_theta.clamp_min(1e-30)

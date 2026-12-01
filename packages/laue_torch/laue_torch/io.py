@@ -12,6 +12,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from .geometry import lattice_setting
+
 
 @dataclass
 class LaueParams:
@@ -163,6 +165,24 @@ def resolve_band(params: LaueParams,
 
 _HC_KEV_A = 12.398419739     # keV·Å (note Å, not nm — midas_hkls uses Å)
 
+MAX_HKL_BOX = 60_000_000     # the box is searched in Python; refuse runaways
+
+
+def standard_space_group(sg_num: int, lattice_nm):
+    """The ``midas_hkls`` setting that matches this cell's Cartesian embedding.
+
+    For the R-centred groups the axes follow the lattice parameters: the
+    rhombohedral cell takes the "R" setting (before, it silently got the
+    hexagonal-axes operators, so absences and structure factors were wrong).
+    Every other group takes its standard setting.
+    """
+    from midas_hkls.space_group import SpaceGroup
+
+    lat = torch.tensor(tuple(lattice_nm), dtype=torch.float64)
+    if lattice_setting(lat, sg_num) == "rhombohedral":
+        return SpaceGroup.from_number(sg_num, "R")
+    return SpaceGroup.from_number(sg_num)
+
 
 def generate_hkls(
     sg_num: int,
@@ -170,6 +190,7 @@ def generate_hkls(
     E_hi_keV: float,
     *,
     d_min_nm: Optional[float] = None,
+    space_group=None,
 ) -> Tensor:
     """Integer (h, k, l) reflection list via :mod:`midas_hkls`.
 
@@ -183,6 +204,10 @@ def generate_hkls(
         Upper energy bound. Sets ``d_min = hc / (2 · E_hi)`` if not given.
     d_min_nm : float, optional
         Override d_min (nm). Use a smaller value to include more reflections.
+    space_group : midas_hkls.SpaceGroup, optional
+        The exact setting to take systematic absences from (e.g. Pbnm,
+        P 1 21/n 1, or one read from a CIF). Default: :func:`standard_space_group`
+        of ``sg_num`` for this lattice.
 
     Returns
     -------
@@ -190,8 +215,6 @@ def generate_hkls(
     """
     try:
         from midas_hkls.lattice import Lattice
-        from midas_hkls.space_group import SpaceGroup
-        from midas_hkls.hkl_gen import generate_hkls as _gen
     except ImportError as exc:  # pragma: no cover
         raise ImportError(
             "midas-hkls is required for HKL generation. "
@@ -202,7 +225,8 @@ def generate_hkls(
     a, b, c, al, be, ga = lattice_nm
     # midas_hkls works in Angstroms.
     lat_A = Lattice(a * 10.0, b * 10.0, c * 10.0, al, be, ga)
-    sg = SpaceGroup.from_number(sg_num)
+    sg = (space_group if space_group is not None
+          else standard_space_group(sg_num, lattice_nm))
 
     if d_min_nm is None:
         # White-beam Bragg cutoff: d_min = λ_min / 2 = hc / (2·E_hi).
@@ -210,27 +234,25 @@ def generate_hkls(
     else:
         d_min_A = d_min_nm * 10.0
 
-    refs = _gen(sg, lat_A, d_min=d_min_A)
+    # The forward model needs every signed reflection, not one per family.
+    # h = g · a (g the reciprocal vector without 2π, |g| = 1/d), so
+    # |h| <= |a| / d_min, and likewise for k and l. This bound holds for any
+    # cell. (Before, the box came from the largest index among the
+    # asymmetric-unit representatives, which dropped reflections near d_min in
+    # triclinic cells.) The small slack keeps a reflection sitting exactly on
+    # the bound.
+    h_max, k_max, l_max = (
+        int(math.floor(x * 10.0 / d_min_A + 1e-9)) for x in (a, b, c))
+    n_box = (2 * h_max + 1) * (2 * k_max + 1) * (2 * l_max + 1)
+    if n_box > MAX_HKL_BOX:
+        raise ValueError(
+            f"{n_box:.2g} candidate reflections (lattice {lattice_nm} nm, "
+            f"d_min {d_min_A:.4g} Å): lower the maximum energy")
 
-    # midas_hkls returns one ASU representative per family. The C/Python
-    # forward simulation iterates over *all* reflection vectors (signed).
-    # Generate the equivalent set by enumerating sign permutations within
-    # the search range — equivalent to looping over {h, k, l} ∈ ℤ³ with
-    # |h|, |k|, |l| bounded.
-    h_max = max(abs(r.h) for r in refs) if refs else 0
-    k_max = max(abs(r.k) for r in refs) if refs else 0
-    l_max = max(abs(r.l) for r in refs) if refs else 0
-    H = max(h_max, k_max, l_max)
-    if H == 0:
-        return torch.zeros((0, 3), dtype=torch.long)
-
-    # Cubic-extent fallback: enumerate the box that contains all ASU reps,
-    # then accept everything midas_hkls considers Bragg-allowed.
-    # We re-test with the SpaceGroup helpers to filter systematic absences.
     out: list[tuple[int, int, int]] = []
-    for h in range(-H, H + 1):
-        for k in range(-H, H + 1):
-            for l in range(-H, H + 1):
+    for h in range(-h_max, h_max + 1):
+        for k in range(-k_max, k_max + 1):
+            for l in range(-l_max, l_max + 1):
                 if (h, k, l) == (0, 0, 0):
                     continue
                 d = lat_A.d_spacing(h, k, l)
@@ -239,6 +261,8 @@ def generate_hkls(
                 if sg.is_systematically_absent(h, k, l):
                     continue
                 out.append((h, k, l))
+    if not out:
+        return torch.zeros((0, 3), dtype=torch.long)
     return torch.tensor(out, dtype=torch.long)
 
 

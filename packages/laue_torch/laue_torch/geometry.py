@@ -100,6 +100,50 @@ def to_rotation_matrix(U: Tensor) -> Tensor:
     raise ValueError(f"Unknown rotation parameterization with shape {tuple(U.shape)}")
 
 
+# ── Detector projection ────────────────────────────────────────────────────
+
+def project_to_detector(
+    kf: Tensor,
+    R_mat: Tensor,
+    P: Tensor,
+    px_size: tuple[float, float],
+    n_pix: tuple[int, int],
+    source_xyz: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Intersect rays ``source + t·kf`` with the detector plane.
+
+    kf         : (..., 3) unit ray directions, lab frame.
+    R_mat      : (3, 3) detector rotation (``xyz_det = R^T · xyz_lab``).
+    P          : (3,) detector translation; the plane is ``z_det = P[2]``.
+    px_size    : (dx, dy) in the length unit of ``P``.
+    n_pix      : (Nx, Ny).
+    source_xyz : ``None`` (origin), (3,), or (..., 3) broadcastable to ``kf``.
+
+    Returns ``(px, py, z, t)``: fractional pixel coordinates (pixel centres at
+    integers), the ray's detector-normal component ``z`` (the ray is heading to
+    the plane only when ``z > 0``) and the path length ``t`` from the source to
+    the plane. ``z`` is clamped to ``1e-9`` inside the division only, so
+    callers must mask on ``z > 0``.
+    """
+    xyz = torch.einsum("ji,...j->...i", R_mat, kf)
+    z = xyz[..., 2]
+    z_pos = z.clamp_min(1e-9)
+    if source_xyz is None:
+        t = P[2] / z_pos
+        proj_x = xyz[..., 0] * t - P[0]
+        proj_y = xyz[..., 1] * t - P[1]
+    else:
+        s_det = torch.einsum("ji,...j->...i", R_mat, source_xyz)
+        t = (P[2] - s_det[..., 2]) / z_pos
+        proj_x = s_det[..., 0] + t * xyz[..., 0] - P[0]
+        proj_y = s_det[..., 1] + t * xyz[..., 1] - P[1]
+    Nx, Ny = n_pix
+    dx, dy = px_size
+    px = proj_x / dx + 0.5 * (Nx - 1)
+    py = proj_y / dy + 0.5 * (Ny - 1)
+    return px, py, z, t
+
+
 # ── Lattice → reciprocal B0 ────────────────────────────────────────────────
 
 RHOMBOHEDRAL_SPACE_GROUPS = frozenset({146, 148, 155, 160, 161, 166, 167})

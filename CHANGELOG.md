@@ -11,6 +11,25 @@ value of `laue_index/pipeline/_version.py`, which older provenance records wrote
 0.7.2) records the package version and source/binary hashes instead.
 
 
+## laue-torch (unreleased)
+
+- **New: `laue_torch.simulate` and the `laue-simulate` command.** Forward
+  simulation of detector frames from orientation spread, bend and strain, white
+  or pink spectra, structure factors, polarisation and absorption, detector PSF,
+  background and noise, with ground-truth tables. Guide:
+  `docs/laue-simulate.md`. Includes an APS 34-ID-E template and
+  `--from-geon`. Against measured data only spot positions were checked.
+- Fixed: `generate_hkls` dropped some reflections near `d_min` in low-symmetry
+  cells (triclinic and monoclinic test cells) because its index search box came
+  from the asymmetric-unit representatives. It now refuses search boxes above
+  6e7 candidates.
+- Fixed: `generate_hkls` used the hexagonal-axes operators for R groups given on
+  rhombohedral axes; it now follows the lattice, and takes an explicit
+  `space_group` for other settings.
+- `geometry.project_to_detector`: the ray-detector intersection, now shared by
+  the forward model and the simulator.
+- Requires `midas-hkls >= 0.17.1` and PyYAML.
+
 ## laue-index 0.8.0 (2026-09-29)
 
 A correctness release from a full code read (2026-09-28). **Several items change
