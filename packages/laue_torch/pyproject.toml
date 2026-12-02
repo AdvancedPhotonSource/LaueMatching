@@ -38,7 +38,7 @@ dependencies = [
     "midas-stress>=0.11.0",   # symmetry-reduced misorientation (RADIANS ->
                               # laue_torch.symmetry converts to degrees),
                               # axis_angle_to_orient_mat, quat_to_orient_mat
-    "midas-hkls>=0.17.1",     # Lattice, SpaceGroup, structure factors, absorption,
+    "midas-hkls>=0.18.0",     # Lattice, SpaceGroup, structure factors, absorption,
                               # anomalous terms, corrections.polarization_factor
     "midas-invert>=0.1.1",    # Laplace uncertainty, fit/relative_l2_loss
 ]
@@ -50,6 +50,7 @@ dev = ["pytest>=7.0", "matplotlib>=3.5"]
 [project.scripts]
 laue-torch = "laue_torch.cli:main"
 laue-simulate = "laue_torch.simulate.cli:main"
+laue-simulate-batch = "laue_torch.simulate.batch:main"
 
 [project.urls]
 Homepage = "https://github.com/AdvancedPhotonSource/LaueMatching"

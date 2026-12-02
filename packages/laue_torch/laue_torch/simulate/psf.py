@@ -225,18 +225,17 @@ def convolve_bin(grid: Tensor, psf: PSF, oversample: int, pad: int,
     size = (next_fast_len(T + kh - 1, real=True), next_fast_len(T + kw - 1, real=True))
     spectrum = torch.fft.rfft2(k, s=size)
     full = torch.zeros(H + kh - 1, W + kw - 1, dtype=torch.float64, device=grid.device)
-    for y0 in range(0, H, T):
-        band = grid[y0:y0 + T]
-        if not bool(band.any()):
-            continue
-        for x0 in range(0, W, T):
-            block = band[:, x0:x0 + T]
-            if not bool(block.any()):
-                continue
-            conv = torch.fft.irfft2(
-                torch.fft.rfft2(block.double(), s=size) * spectrum, s=size)
-            h, w = block.shape[0] + kh - 1, block.shape[1] + kw - 1
-            full[y0:y0 + h, x0:x0 + w] += conv[:h, :w]
+    # which tiles hold signal, found in one pass (and one device synchronisation)
+    rows = [grid[y0:y0 + T] != 0 for y0 in range(0, H, T)]
+    occupied = torch.stack([torch.stack([b[:, x0:x0 + T].any() for x0 in range(0, W, T)])
+                            for b in rows])
+    for iy, ix in torch.nonzero(occupied).tolist():
+        y0, x0 = iy * T, ix * T
+        block = grid[y0:y0 + T, x0:x0 + T]
+        conv = torch.fft.irfft2(
+            torch.fft.rfft2(block.double(), s=size) * spectrum, s=size)
+        h, w = block.shape[0] + kh - 1, block.shape[1] + kw - 1
+        full[y0:y0 + h, x0:x0 + w] += conv[:h, :w]
     r0, c0 = kh // 2 + pad, kw // 2 + pad
     cut = full[r0:r0 + Ny * s, c0:c0 + Nx * s]
     return cut.reshape(Ny, s, Nx, s).sum(dim=(1, 3)).clamp_min(0.0)

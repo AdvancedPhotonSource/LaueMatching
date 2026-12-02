@@ -212,6 +212,8 @@ A list; each entry is one grain, domain, layer or phase.
 | `weight` | 1 | relative amount of material |
 | `depth_um` | whole plate, or a thin layer | `[z0, z1]` along the beam from the surface |
 | `position_um` | `[0,0,0]` | lab offset of the diffracting volume |
+| `extinction` | none (kinematical) | perfect blocks and/or a mosaic, see [Extinction](#extinction) |
+| `tds` | none | thermal diffuse scattering from the elastic constants, see [Thermal diffuse scattering](#thermal-diffuse-scattering) |
 
 - `sigma_deg` is the standard deviation of each component of the rotation vector.
   For an isotropic spread the mean misorientation is about `1.6 σ`.
@@ -298,11 +300,92 @@ Shot noise has the correct mean and variance in every pixel. For one photon
 energy it is exact photon counting; where energies mix in an `energy` response
 it matches those two moments only.
 
+### Extinction
+
+Off by default, so the intensities are kinematical and strong low-order
+reflections of a good crystal come out too bright. Per crystal:
+
+```yaml
+crystals:
+  - material: Cu
+    extinction:
+      block_um: 4.0              # perfect blocks of this thickness (primary)
+      mosaic_sigma_deg: 0.05     # or "spread": the crystal's own spread (secondary)
+      path_um: 30.0              # mean path through the crystal (with the mosaic)
+      geometry: laue             # laue (transmission, default) or bragg
+```
+
+At least `block_um` or `mosaic_sigma_deg` with `path_um`. Each ray's intensity is
+multiplied by a factor from `midas_hkls.white_beam_extinction_factor` (formulas,
+conventions and limits are in its docstrings):
+
+- **Primary.** A perfect block of thickness `t` diffracts the fraction
+  `(1/2A) ∫₀²ᴬ J₀(u) du`, `A = π t / Λ`, of the kinematical integrated intensity
+  (exact for a perfect slab, symmetric Laue case, no absorption), with the
+  Pendellösung length `Λ` of the ray's own reflection, wavelength, Bragg angle and
+  polarisation. A path of 0.18 Λ already costs 10 %.
+- **Secondary.** Blocks misoriented by a Gaussian of standard deviation `η`:
+  Darwin's energy-transfer equations over the mean path give a factor of
+  `x = Q T / (√(2π) η)`, `Q = r_e² λ³ |F|² C² / (V² sin 2θ)`. With blocks as well,
+  `Q` carries the block's own factor (the Becker–Coppens construction). For white
+  radiation the integral over the deflection at fixed wavelength is the integral
+  over wavelength at fixed direction, so the factor applies to a polychromatic
+  ray with `Q` at its own wavelength.
+- σ and π polarisation are treated separately and weighted by the beam
+  polarisation.
+
+The spot table gets `extinction_factor` (photon-weighted, 1 without extinction).
+Limits: no absorption inside the two-beam equations (sample absorption
+multiplies separately), symmetric geometry, a Gaussian mosaic, a single mean
+path, no multiple diffraction. `mosaic_sigma_deg` is a separate parameter from
+`spread`: `spread` only widens the spots; use `"spread"` when they are the same
+mosaic. Extinction needs a material with atoms.
+
+### Thermal diffuse scattering
+
+Off by default. Per crystal:
+
+```yaml
+crystals:
+  - material: Cu
+    tds:
+      temperature_K: 300
+      elastic_GPa: {C11: 168.4, C12: 121.4, C44: 75.4}   # cubic; or C11 C12 C13 C33 C44 (hexagonal),
+                                                         # or a 6x6 Voigt matrix
+      cutoff: 1.0       # fraction of the Brillouin-zone radius (default 1)
+      scale: 1.0        # multiplies the amplitude
+      rays: 4096        # diffuse sub-rays (quasi-random q); more = smoother. Sums are
+                        # accurate at the default but single pixels are grainy (tens of
+                        # per cent): raise it if the diffuse image is a training target
+```
+
+Around every reciprocal-lattice node the acoustic phonons scatter first-order
+diffuse intensity `|F|² e^{-2M} k_B T Q·Γ⁻¹(q̂)·Q / (q² (2π)³)` per reciprocal
+volume (`Γ` is the Christoffel matrix `C_ijkl q̂_j q̂_l`, `Q = G + q`), in the same
+units as the Bragg weight (`midas_hkls.diffuse` has the formulas). Each diffuse
+sub-ray is a Bragg-type ray at the point `G + q` (energy and pixel follow from
+the same Laue condition), so it passes through absorption, polarisation, sensor
+and PSF like the spots (the PSF at pixel rather than sub-pixel resolution, as the
+diffuse field is smooth) and shows the radial streaks, the diffuse halo and the
+cusp at each spot. The elastic axes are the crystal frame of the
+simulator (`a` along x, `b` in the x-y plane; for hexagonal `z` along `c`).
+
+The result has `tds_adu` (noise-free, added to `expected_adu`; also in the
+file's `truth` group) and `info["tds"]` with the cut-off radius, the node count
+and `b_elastic_A2`: the isotropic Debye-Waller B that the same elastic constants
+imply. A warning is raised when it differs from the structure's mean `B_iso` by
+more than a factor 2, because the diffuse and the Bragg weights then disagree
+about how much the atoms move. Limits: acoustic branches only, first order,
+classical equipartition (overestimates at low temperature), a spherical cutoff
+that overestimates near the zone boundary, no optic modes, and the Bragg weight
+is not reduced by the diffuse intensity (the structure's `B_iso` already sets
+it). The normalisation was checked against a direct numerical integral, not
+against a measured frame. TDS needs a material with atoms.
+
 ### Not modelled
 
-Extinction and other dynamical effects (strong reflections of near-perfect
-crystals will be too bright), thermal diffuse and fault streaks, multiple
-scattering, powder rings from mounts or substrates, scattering of the incident
+Other dynamical effects (anomalous transmission, multiple diffraction), fault
+streaks, optic-mode and higher-order diffuse scattering, powder rings from mounts or substrates, scattering of the incident
 beam by optics, charge sharing and afterglow, spatially varying PSF. Sensor
 efficiency uses the total attenuation coefficient, so deposited energy is
 overestimated where Compton scattering matters. Ions without tabulated form
@@ -346,7 +429,7 @@ used in the frame.
 | `major_px`, `minor_px`, `angle_deg` | RMS size from spread, beam and depth, **without** the PSF; angle from +x towards +y |
 
 `spots` has the same flags per reflection plus `h k l`, energy and its spread,
-`two_theta_deg`, `F2`, the unbroadened position `nominal_x_px / nominal_y_px /
+`two_theta_deg`, `F2`, `extinction_factor`, the unbroadened position `nominal_x_px / nominal_y_px /
 nominal_energy_keV`, and `n_eff` (effective number of sub-rays behind the spot).
 
 The tables include spots centred off the panel whose edge or PSF tail reaches
@@ -373,6 +456,186 @@ test sets by distinct ranges. The tutorial script uses all materials of your
 config, keeps crystals within a plate sample, and randomises crystals, constant
 background and exposure.
 
+### Batch datasets for training (`laue-simulate-batch`)
+
+For thousands of frames use the batch command: one worker process per GPU (or
+several per GPU), or many CPU processes. It has two modes:
+
+- **shared** (`--mode shared` or `dataset.mode: shared`): frames share the
+  detector, beam, sample and materials, so reflection lists, structure factors,
+  attenuation, PSF and background are computed once and kept on the device, and
+  `batch_frames` frames are rendered together. Use this on a GPU. The physics is
+  the reference engine's; the sub-rays differ (each reflection gets as many as
+  its spot size needs; spots cut by the band, and every spot of a spectrum that
+  is not flat, are first probed with a few rays to find how many count), so a
+  frame agrees statistically with `Simulator.run`, not bit for bit. It warns like
+  the engine when a strong spot stays under-sampled. `bend` and
+  `orientation_list` are not available, and `info["tds"]["photons"]` counts the
+  diffuse photons landing on or next to the panel in both modes.
+- **independent** (default): every frame is a `Simulator.run`, the reference.
+
+```bash
+laue-simulate-batch batch.yaml -o data/train --devices cuda:0,cuda:1 --mode shared --batch-frames 16
+laue-simulate-batch batch.yaml -o data/train --devices cpu --workers-per-device 16
+laue-simulate-batch batch.yaml -o data/val --seed 1000000 --frames 2000   # separate seed range
+```
+
+`batch.yaml` is an ordinary simulator config (its geometry, beam, sample, materials,
+PSF, sampling; its own `crystals` are ignored) plus a `dataset:` block that says
+what varies per frame. Every value is a distribution: a number, `{uniform: [a, b]}`,
+`{log_uniform: [a, b]}`, `{normal: [m, s]}`, `{int: [a, b]}` (inclusive) or
+`{choice: [...], p: [...]}`.
+
+```yaml
+dataset:
+  frames: 100000
+  seed: 0                    # frame i uses simulator seed seed + i
+  shard_size: 256            # frames per shard_NNNNN.h5
+  mode: shared               # or independent
+  batch_frames: 16           # shared mode: frames rendered together (GPU memory grows with it)
+  store:
+    noisy: true              # which images
+    bragg: true
+    tds: true
+    background: false
+    dtype: float16           # of the noise-free images; left out, float32 is used when
+                             # binning or an exposure above 60000 could exceed float16
+    format: dense            # or sparse: only pixels above sparse_min_adu
+    sparse_min_adu: {image: 200, bragg_adu: 0.5, tds_adu: 0.5}   # image needs a value when sparse
+    compression: none        # none (default in shared mode), lzf, gzip
+    bin: 1                   # sum b x b pixels (spot positions and sizes follow)
+    roi: null                # [x0, y0, width, height] crop, before binning
+  grains:
+    count: {int: [1, 4]}                      # grains per frame, random orientations (uniform on SO(3))
+    materials: [Ni]                           # or {Ni: 0.7, Cu: 0.3} as weights
+    spread_sigma_deg: {log_uniform: [0.01, 0.2]}
+    strain_sigma: {log_uniform: [1.0e-5, 5.0e-4]}
+    weight: {uniform: [0.3, 1.0]}
+    depth_um: {start: {uniform: [0, 30]}, length: {uniform: [10, 60]}}   # clipped to the plate
+    extinction: {probability: 0.5, block_um: {log_uniform: [1, 20]},
+                 mosaic_sigma_deg: {log_uniform: [0.01, 0.1]}, path_um: {uniform: [10, 50]}}
+    tds: {probability: 0.7, temperature_K: {uniform: [100, 500]}, rays: 2048,
+          elastic_GPa: {Ni: {C11: 246.5, C12: 147.3, C44: 124.7}}}   # one entry per material
+  background: {constant_adu: {uniform: [0, 50]}}
+  exposure: {peak_counts_adu: {log_uniform: [2000, 30000]}}
+  noise: {read_noise_adu: {uniform: [1, 6]}}
+  variants:                  # spectrum and detector pose cannot change inside one Simulator,
+    count: 8                 # so K variants are drawn once (from the seed) and each frame picks one
+    spectrum: {e_min_keV: {uniform: [8, 12]}, e_max_keV: {uniform: [26, 32]}}   # keys of your spectrum type
+    # pose jitter in the form your detector block uses: distance/centre ...
+    detector: {distance_mm_sigma: 2.0, beam_center_px_sigma: 3.0}
+    # ... or, for a P_m / R_rodrigues_rad pose (34ide template):
+    # detector: {P_mm_sigma: 0.5, R_rad_sigma: 0.002}
+```
+
+A frame depends only on `(seed, index)`: the dataset is identical for any worker
+count, a finished shard is never redone (rerun the same command to resume), and
+any frame can be regenerated alone. Changing the config in an existing folder is
+refused unless you pass `--overwrite` (which removes the shards only then;
+`--batch-frames` may be changed between runs). CPU and GPU runs differ in their noise, and so
+may two different GPU models: a noisy frame is reproducible on the same kind of
+device only.
+
+Output folder: `shard_NNNNN.h5`, `manifest.csv` (one row per frame: seed, shard,
+variant, number of grains and spots, drawn settings, intensity scale, warnings),
+`variants.json` (the spectrum and detector of every variant: spot pixel
+positions refer to the frame's own variant) and `dataset_config.json`. Each shard
+holds, frame axis first:
+
+| group | content |
+|---|---|
+| `images/image` | recorded frame (detector dtype) |
+| `images/bragg_adu`, `tds_adu`, `background_adu` | noise-free parts (float16 or float32), as chosen in `store` |
+| `orientations` | `(n, max_grains, 3, 3)` crystal-to-lab, NaN padded |
+| `spots/<column>`, `spots/offsets` | the spot table of every frame, flat; frame `i` is rows `offsets[i]:offsets[i+1]` (`material` is an index into the shard's `materials` attribute) |
+| `peaks/...` | the same for the merged-harmonic table |
+| `frames/...` | `seed`, `variant`, `n_grains`, `n_spots`, `intensity_scale`, `saturated_pixels`, drawn `peak_counts_adu`, `background_constant_adu`, `read_noise_adu`, `params_json` (the drawn crystals) |
+
+A sparse channel is `images_sparse/<name>` with `index` (flat pixel index),
+`value`, per-frame `offsets` and the image `shape`; pixels at or below
+`sparse_min_adu` are lost. The reader returns dense images either way. With
+`roi` or `bin`, spot and peak positions and sizes are in the stored image's
+pixels; flags such as `on_panel` still refer to the whole detector.
+
+To train without writing anything, generate on the fly (give each GPU's process
+its own `start`, or they all make the same frames):
+
+```python
+from laue_torch.simulate.batch import iter_batches
+for indices, images, results in iter_batches("batch.yaml", device="cuda", batch_frames=16):
+    x = images["image"]               # (16, rows, cols) tensor on the GPU
+    spots = results[0]["spots"]       # tables=False skips them and is faster
+```
+
+Read it with PyTorch:
+
+```python
+from laue_torch.simulate.reader import ShardDataset, collate
+ds = ShardDataset("data/train", images=("image", "tds_adu"), tables=("spots",))
+loader = torch.utils.data.DataLoader(ds, batch_size=8, num_workers=4, collate_fn=collate)
+```
+
+Items hold `(1, rows, cols)` float32 images, the spot tables as dicts of 1-D
+tensors (ragged: `collate` keeps them as lists) and `orientations`.
+Throughput on one shared GPU host (NVIDIA H200 cards, 64 CPU cores, used with
+other users). Config: the 34-ID-E detector pose at 2048 × 2048, flat 5–30 keV
+beam, Ni, bulk sample with all grains at zero depth, 1 to 4 grains, extinction
+and thermal diffuse scattering each drawn on about half of the grains; noisy,
+Bragg and diffuse images written to node-local disk. Wall time to process exit,
+start-up included (flushing the files to disk afterwards took a few seconds
+more).
+
+| run | frames | frames/s | MB/frame |
+|---|---|---|---|
+| independent, one worker, lzf (its default) | 48 | 1.5 | 13 |
+| independent, one worker | 384 | 2.0–2.5 | 13–25 |
+| independent, four workers on one GPU, uncompressed | 96 | 3.4 | 25 |
+| shared, batch 16, one H200, uncompressed | 384 | 14–18 over reruns | 25 |
+| shared, lzf | 192–384 | 8 to 9 | 13 |
+| shared, bin 2 | 384 | 16 | 8.4 |
+| shared, sparse (image > 200, bragg and tds > 0.5 ADU) | 384 | 10 | 20 |
+| shared, 3 GPUs (2 H200 + 1 RTX PRO 6000) | 384 | 21 | 25 |
+| on the fly (`iter_batches`, warm, nothing written), one H200 | 320 | 25 | 0 |
+
+A later build (variance of spots and diffuse scattering on one grid), single
+runs, same config and host, each reproduced once within 15 %:
+
+| run | frames | to exit / flushed to disk, frames/s | MB/frame |
+|---|---|---|---|
+| shared, one H200 | 768 | 20 / 14 | 25 |
+| shared, 3 GPUs (2 H200 + 1 RTX PRO 6000) | 1536 | 45 / 25 | 25 |
+| same, bin 2 | 1536 | 50 / 35 | 8.4 |
+| same, sparse Bragg > 0.5 ADU and diffuse > 5 ADU, no noisy image | 1536 | 52 / 49 | 0.9 |
+| same, sparse with diffuse > 0.5 ADU | 1536 | 48 / 43 | 3.5 |
+| on the fly, three processes on the three GPUs, sum of their rates | 640 each | 85 to 96 | 0 |
+
+Full dense frames are limited by the disk (about 650 MB/s on that node); small
+or no output scales with the number of GPUs. A sparse threshold is lossy: at
+5 ADU the diffuse images keep about two thirds of the summed intensity, but half
+of the frames with diffuse scattering keep under 1 % of theirs. Use 0.5 ADU or
+keep the diffuse image dense unless only strong diffuse features matter. In
+these runs more than a third of the frames hit `max_samples` (counted in the
+warnings); raise it if their spots must be smooth.
+
+So on one GPU shared mode is roughly 6 to 8 times one independent worker at the
+same frame count, and about 4 times four of them. These are rates to process
+exit; with the files flushed to disk they are about a quarter lower. Writing is a large part of the cost (three GPUs gave
+only 1.3 times one). Two shared workers on one GPU did not help. Sparse output
+only pays for channels that are sparse: in these frames the Bragg image above
+0.5 ADU is 2 % of pixels (0.5 MB), but the noisy image above 200 ADU and the
+diffuse image above 0 are about 63 % of pixels. Store the Bragg image sparse,
+give the diffuse image a threshold (or leave it out), and keep the noisy image
+dense, or generate on the fly. Measure your own config.
+
+Per-frame warnings are not printed; their number is in the manifest and the
+distinct messages (numbers replaced by `#`) are counted at the end. Notes:
+a 2048 × 2048 frame is about 8 MB as uint16 and 8 MB per float16 clean image,
+before compression; each worker holds one `Simulator` per variant it meets;
+a Mac should use few workers (about 3 GB each is possible at full size); with
+`temperature_K` varying, the implied Debye-Waller B changes with it, so the
+structure's `B_iso` agrees with the diffuse amplitude only at one temperature
+(that warning is counted, not repeated).
+
 ## Matching a real detector
 
 In this order, using frames from your instrument:
@@ -396,7 +659,9 @@ near the detector, so broad spreads, narrow bands and many crystals are slow.
 `per_crystal_images` holds one fine grid per crystal (about 1.7 GB for 8 crystals
 on 1024 × 1024). The reflection list is built in Python: cells above ~1 nm, or
 maximum energies far above 30 keV, take minutes, and very large searches are
-refused. The GPU path (`--device cuda`) has not been tested.
+refused. On a GPU (`--device cuda`) a single `Simulator.run` frame agrees with
+the CPU to rounding (its noise differs); the speed-up of a single frame is small,
+use `laue-simulate-batch --mode shared` for many.
 
 ## Checks
 
@@ -415,7 +680,8 @@ lay within 2 px of a simulated one, median 0.35 px; a transposed image and five
 random orientations (controls, not re-fitted to the frame) matched none. This
 tests geometry and image layout, not intensities. The measured data are not part of the repository.
 
-Requires `midas-hkls` 0.17.1 or later (earlier versions had wrong symmetry
+Requires `midas-hkls` 0.18.0 or later (extinction and thermal-diffuse kernels;
+versions before 0.17.1 also had wrong symmetry
 operators for space groups 151, 153 and 178 to 181).
 
 For gradient-based fitting use `laue_torch.LaueForwardModel`; this simulator is

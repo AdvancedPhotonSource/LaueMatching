@@ -63,6 +63,7 @@ _CRYSTAL_DEFAULTS: dict[str, Any] = {
     "material": None, "orientation": None, "spread": None, "bend": None,
     "orientation_list": None, "strain": None, "strain_sigma": None,
     "weight": 1.0, "depth_um": None, "position_um": [0.0, 0.0, 0.0],
+    "extinction": None, "tds": None,
 }
 
 
@@ -81,6 +82,26 @@ def plain(value):
     if hasattr(value, "tolist"):           # numpy / torch scalar or array
         return plain(value.tolist())
     return copy.copy(value)
+
+
+def expand_params_file(raw: dict, base_dir) -> None:
+    """Replace a ``params_file`` entry by the blocks it stands for (in place);
+    what the config says itself wins."""
+    params_file = raw.pop("params_file", None)
+    if params_file is None:
+        return
+    from_file = from_laue_params(Path(base_dir) / params_file)
+    for key, block in from_file.items():
+        if key == "materials":
+            raw.setdefault("materials", {})
+            for name, mat in block.items():
+                raw["materials"].setdefault(name, mat)
+        elif key == "beam":
+            raw.setdefault("beam", {}).setdefault("spectrum", block["spectrum"])
+        else:
+            merged = dict(block)
+            merged.update(raw.get(key, {}))
+            raw[key] = merged
 
 
 def load_config(path: str | Path) -> dict:
@@ -130,20 +151,7 @@ def resolve_config(raw: dict, base_dir: str | Path = ".") -> dict:
         raise ValueError("config must be a mapping")
     raw = plain(raw)
     stored = raw.pop("_base_dir", None)
-    params_file = raw.pop("params_file", None)
-    if params_file is not None:
-        from_file = from_laue_params(Path(base_dir) / params_file)
-        for key, block in from_file.items():
-            if key == "materials":
-                raw.setdefault("materials", {})
-                for name, mat in block.items():
-                    raw["materials"].setdefault(name, mat)
-            elif key == "beam":
-                raw.setdefault("beam", {}).setdefault("spectrum", block["spectrum"])
-            else:
-                merged = dict(block)
-                merged.update(raw.get(key, {}))
-                raw[key] = merged
+    expand_params_file(raw, base_dir)
     unknown = set(raw) - _TOP
     if unknown:
         raise ValueError(f"unknown top-level config keys: {sorted(unknown)}")
@@ -260,6 +268,11 @@ def resolve_crystal(c: dict, materials: dict, index: int = 0) -> dict:
     _vector(cc["position_um"], (3,), f"crystals[{index}].position_um")
     if cc["depth_um"] is not None:
         _vector(cc["depth_um"], (2,), f"crystals[{index}].depth_um")
+    from .extinction import parse_extinction
+    from .tds import parse_tds
+
+    cc["extinction"] = parse_extinction(cc["extinction"], index)
+    cc["tds"] = parse_tds(cc["tds"], index)
     return cc
 
 

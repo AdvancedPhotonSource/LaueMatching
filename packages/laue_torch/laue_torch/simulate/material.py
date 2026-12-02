@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from ..geometry import RHOMBOHEDRAL_SPACE_GROUPS, lattice_setting
+from ..geometry import RHOMBOHEDRAL_SPACE_GROUPS, lattice_setting, reciprocal_matrix
 from ..io import generate_hkls, standard_space_group
 
 __all__ = ["Absorber", "Phase", "build_absorber", "interp_grid"]
@@ -125,8 +125,43 @@ class Absorber:
         self.mass_fractions = {k: v / total for k, v in mass_fractions.items()}
         self.density = float(density_g_cm3)
 
+    # fine log-spaced table, 1 to 200 keV (0.3 eV steps at 10 keV): evaluating the
+    # attenuation data directly for millions of rays costs more than the tracing
+    _LO, _HI, _N = 1.0, 200.0, 200_001
+
     def mu_per_um(self, E_keV: Tensor) -> Tensor:
-        """Linear attenuation (1/µm) at photon energies ``E_keV``."""
+        """Linear attenuation (1/µm) at photon energies ``E_keV``.
+
+        Interpolated from a table built once from ``midas_hkls`` (log-log, so
+        exact between absorption edges, and cells holding an edge are evaluated
+        directly); energies outside 1 to 200 keV are evaluated directly.
+        """
+        if E_keV.numel() <= 64:
+            return self._exact(E_keV)
+        key = str(E_keV.device)
+        cache = self.__dict__.setdefault("_tables", {})
+        if key not in cache:
+            lx = torch.linspace(math.log(self._LO), math.log(self._HI), self._N,
+                                dtype=torch.float64)
+            cache[key] = torch.log(self._exact(torch.exp(lx))).to(E_keV.device)
+        table = cache[key]
+        step = (math.log(self._HI) - math.log(self._LO)) / (self._N - 1)
+        u = (torch.log(E_keV.double()) - math.log(self._LO)) / step
+        inside = (u >= 0) & (u <= self._N - 1)
+        if not bool(inside.all()):
+            return self._exact(E_keV)
+        i = u.floor().long().clamp(max=self._N - 2)
+        w = u - i
+        lo, hi = table[i], table[i + 1]
+        out = torch.exp(lo * (1 - w) + hi * w)
+        # a cell holding an absorption edge (a jump no smooth law makes in one
+        # step) is evaluated directly, so edges stay exactly where they are
+        edge = (hi - lo).abs() > 1e-3
+        if bool(edge.any()):
+            out[edge] = self._exact(E_keV[edge].double())
+        return out.to(E_keV.dtype)
+
+    def _exact(self, E_keV: Tensor) -> Tensor:
         from midas_hkls.absorption import mass_attenuation_coefficient
 
         lam = _HC_KEV_A / E_keV
@@ -260,6 +295,8 @@ class Phase:
                 sum(mass.values()) / _AVOGADRO / (self.volume_A3 * 1e-24)))
             self.absorber = Absorber(mass, self.density)
         self._hkl_cache: dict[float, Tensor] = {}
+        self._g_cache: dict[float, Tensor] = {}      # |G| of each cached list
+        self._factor_cache: Optional[tuple] = None      # (sorted hkl keys, f0, G)
         self._corr_cache: dict[tuple, Tensor] = {}
 
     def _check_axes(self) -> None:
@@ -289,11 +326,68 @@ class Phase:
 
     def hkls(self, e_max_keV: float) -> Tensor:
         """All allowed reflections that can diffract below ``e_max_keV``."""
-        key = round(float(e_max_keV), 6)
+        e = float(e_max_keV)
+        # Generating a list costs about a second and the limit moves with every
+        # frame's random strain: generate once on a limit rounded UP onto a 6 %
+        # ladder, then cut that list back to the limit asked for
+        key = round(10.0 ** (math.ceil(math.log10(e) * 40.0 - 1e-9) / 40.0), 6)
         if key not in self._hkl_cache:
-            self._hkl_cache[key] = generate_hkls(
-                self.sg_num, self.lattice_nm, key, space_group=self.space_group)
-        return self._hkl_cache[key]
+            full = generate_hkls(self.sg_num, self.lattice_nm, key,
+                                 space_group=self.space_group)
+            B = reciprocal_matrix(torch.tensor(self.lattice_nm, dtype=torch.float64),
+                                  self.sg_num)
+            self._hkl_cache[key] = full
+            self._g_cache[key] = (full.double() @ B.T).norm(dim=-1)      # rad/nm
+        limit = 4.0 * math.pi * e / (_HC_KEV_A / 10.0) * (1.0 + 1e-12)
+        return self._hkl_cache[key][self._g_cache[key] <= limit]
+
+    def _factors(self, hk: Tensor) -> tuple[Tensor, Tensor]:
+        """Form factors and geometric factors of ``hk``, computing only those
+        not seen before (they depend on the reflection alone, and every frame of
+        a dataset asks for nearly the same ones)."""
+        from midas_hkls.form_factors import form_factor_batch
+        from midas_hkls.structure_factor import s_squared, structure_factors
+
+        h = hk.to(torch.int64)
+        keys = ((h[:, 0] + 32768) << 32) + ((h[:, 1] + 32768) << 16) + (h[:, 2] + 32768)
+        n_el = len(self._parts)
+        if self._factor_cache is None:
+            self._factor_cache = (torch.zeros(0, dtype=torch.int64),
+                                  torch.zeros(0, n_el, dtype=torch.float64),
+                                  torch.zeros(0, n_el, dtype=torch.complex128))
+        have, f0_all, g_all = self._factor_cache
+        if len(have):
+            pos = torch.searchsorted(have, keys).clamp(max=len(have) - 1)
+            new = torch.unique(keys[have[pos] != keys])
+        else:
+            new = torch.unique(keys)
+        if len(new) and self._hkl_cache:
+            # anything missing: do the whole reflection list in one go (one call for
+            # thousands of reflections costs little more than one for forty)
+            full = self._hkl_cache[max(self._hkl_cache)].to(torch.int64)
+            fk = ((full[:, 0] + 32768) << 32) + ((full[:, 1] + 32768) << 16) + (full[:, 2] + 32768)
+            new = torch.unique(torch.cat([new, fk]))
+            if len(have):
+                pos = torch.searchsorted(have, new).clamp(max=len(have) - 1)
+                new = new[have[pos] != new]
+        if len(new):
+            nh = torch.stack([(new >> 32) - 32768, ((new >> 16) & 0xFFFF) - 32768,
+                              (new & 0xFFFF) - 32768], dim=1).to(hk.dtype)
+            f0s, Gs = [], []
+            for el, ct in self._parts:
+                s2 = s_squared(nh.to(ct.lattice_params.dtype), ct.lattice_params)
+                f0 = form_factor_batch(s2, [el])[:, 0].to(torch.float64)
+                F = structure_factors(ct, nh).to(torch.complex128)
+                f0s.append(f0)
+                Gs.append(F / f0)
+            have = torch.cat([have, new])
+            order = torch.argsort(have)
+            have = have[order]
+            f0_all = torch.cat([f0_all, torch.stack(f0s, dim=1)])[order]
+            g_all = torch.cat([g_all, torch.stack(Gs, dim=1)])[order]
+            self._factor_cache = (have, f0_all, g_all)
+        pos = torch.searchsorted(have, keys)
+        return f0_all[pos], g_all[pos]
 
     def f2_table(self, hkls: Tensor, e_min: float, e_max: float
                  ) -> tuple[Tensor, float, float]:
@@ -313,18 +407,8 @@ class Phase:
             return torch.ones(H, 2, dtype=torch.float64), e_min, max(e_max - e_min, 1e-6)
 
         from midas_hkls.anomalous import anomalous_correction
-        from midas_hkls.form_factors import form_factor_batch
-        from midas_hkls.structure_factor import s_squared, structure_factors
 
-        f0s, Gs = [], []
-        for el, ct in self._parts:
-            s2 = s_squared(hk.to(ct.lattice_params.dtype), ct.lattice_params)
-            f0 = form_factor_batch(s2, [el])[:, 0].to(torch.float64)
-            F = structure_factors(ct, hk).to(torch.complex128)
-            f0s.append(f0)
-            Gs.append(F / f0)
-        f0 = torch.stack(f0s, dim=1)                      # (H, n_el)
-        G = torch.stack(Gs, dim=1)                        # (H, n_el)
+        f0, G = self._factors(hk)                          # (H, n_el) each
 
         if not self.anomalous:
             F = (G * f0).sum(dim=1)

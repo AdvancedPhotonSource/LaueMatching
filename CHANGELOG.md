@@ -11,7 +11,43 @@ value of `laue_index/pipeline/_version.py`, which older provenance records wrote
 0.7.2) records the package version and source/binary hashes instead.
 
 
-## laue-torch (unreleased)
+## laue-torch 0.3.0 (2026-12-02)
+
+- **New: `laue-simulate-batch` for training datasets.** A `dataset:` block in the
+  config gives distributions for grains (count, orientation, spread, strain,
+  depth, weight), extinction, thermal diffuse scattering, background, exposure
+  and read noise, plus K spectrum/detector-pose variants. Frames go into sharded
+  HDF5 files (noisy frame, noise-free Bragg/diffuse/background images,
+  orientations, spot and peak tables, a manifest) with a PyTorch reader
+  (`laue_torch.simulate.reader.ShardDataset`). A frame depends only on
+  `(seed, index)`, reruns resume, and a changed config or input file in an old
+  folder is refused.
+- **Two modes.** `independent` runs `Simulator` for every frame. `shared` renders
+  many frames at once from one precomputed setup with the same per-ray physics,
+  for GPUs. It agrees with `Simulator.run` statistically, not bit for bit, gives
+  each reflection the rays its spot needs (probing narrow or structured bands
+  first) and warns when a strong spot stays under-sampled. On an NVIDIA H200,
+  2048 x 2048 frames: about 20 frames/s writing full images to local disk,
+  against about 2 for one independent worker (a measurement on one shared host;
+  see the guide).
+- Output options: dense or sparse images, none/lzf/gzip, crop, binning, and
+  on-the-fly generation with `iter_batches` (nothing written).
+- **Extinction (per crystal).** `extinction: {block_um, mosaic_sigma_deg,
+  path_um, geometry}` applies a per-ray primary (perfect blocks) and/or
+  secondary (Gaussian mosaic, Darwin energy transfer, Laue or Bragg) factor;
+  the spot table gains `extinction_factor`.
+- **Thermal diffuse scattering (per crystal).** `tds: {temperature_K,
+  elastic_GPa, ...}` adds first-order acoustic diffuse scattering from the
+  elastic constants through the same Laue condition as the spots (`tds_adu`).
+  Checked against a direct numerical integral over wavelength and direction, not
+  against measured frames.
+- `Simulator.run` is faster when called repeatedly (reflection lists, structure
+  factors, attenuation and detector patterns are reused); the diffuse image is
+  rendered at pixel resolution; noise is drawn on the compute device, so a GPU
+  run's noise differs from a CPU run's.
+- Requires `midas-hkls >= 0.18.0` (the extinction and diffuse kernels).
+
+## laue-torch 0.2.0 (2026-12-02)
 
 - **New: `laue_torch.simulate` and the `laue-simulate` command.** Forward
   simulation of detector frames from orientation spread, bend and strain, white

@@ -256,11 +256,49 @@ def background(
     return adu, var
 
 
+_FIXED: dict = {}
+
+
+def _fixed_pattern(seed: int, Ny: int, Nx: int):
+    """Flat-field, hot/dead-pixel draws of a detector: they depend only on
+    ``fixed_pattern_seed`` and the shape, so they are drawn once per process
+    (three 4096 x 4096 double draws cost ~0.3 s a frame otherwise)."""
+    key = (seed, Ny, Nx)
+    if key not in _FIXED:
+        if len(_FIXED) > 2:
+            _FIXED.clear()
+        g = torch.Generator().manual_seed(
+            int(np.random.SeedSequence([seed, 4]).generate_state(1, np.uint64)[0] >> 1))
+        flat = torch.randn((Ny, Nx), generator=g, dtype=torch.float64)
+        u = torch.rand((Ny, Nx), generator=g, dtype=torch.float64)
+        level = torch.rand((Ny, Nx), generator=g, dtype=torch.float64)
+        _FIXED[key] = (flat, u, level)
+    return _FIXED[key]
+
+
+_FIXED_DEV: dict = {}
+
+
+def _fixed_on(key: tuple, flat, u, level, dev, precision):
+    """The fixed-pattern arrays on a device, moved once (not once a frame).
+    ``key`` is what the arrays depend on (seed and shape), never their identity."""
+    key = key + (str(dev), precision)
+    if key not in _FIXED_DEV:
+        if len(_FIXED_DEV) > 2:
+            _FIXED_DEV.clear()
+        _FIXED_DEV[key] = tuple(t.to(dev, precision) for t in (flat, u, level))
+    return _FIXED_DEV[key]
+
+
 def apply_noise(
     expected_adu: Tensor, variance_adu: Tensor, det: Detector, mask: Tensor,
     poisson: bool, frame_rng: torch.Generator, quiet: bool = False,
+    return_tensor: bool = False, precision: torch.dtype = torch.float64,
 ) -> tuple[np.ndarray, int]:
-    """Turn the mean signal (CPU, above offset) into a recorded frame.
+    """Turn the mean signal (above offset) into a recorded frame.
+
+    The noise is drawn on ``frame_rng``'s device (a GPU run draws on the GPU:
+    ten times faster; its realisation differs from a CPU run's).
 
     Shot noise is drawn as a scaled Poisson variable that has the right mean AND
     variance in every pixel: ``k ~ Poisson(mean^2 / var)``, signal
@@ -272,10 +310,14 @@ def apply_noise(
     """
     c = det.cfg
     Ny, Nx = expected_adu.shape
-    fixed = torch.Generator().manual_seed(
-        int(np.random.SeedSequence([int(c["fixed_pattern_seed"]), 4])
-            .generate_state(1, np.uint64)[0] >> 1))
+    flat, hot_u, hot_level = _fixed_pattern(int(c["fixed_pattern_seed"]), Ny, Nx)
 
+    dev = frame_rng.device
+    mask = mask.to(dev)
+    expected_adu, variance_adu = (t.to(dev, precision) for t in (expected_adu, variance_adu))
+    if dev.type != "cpu" or precision != torch.float64:
+        flat, hot_u, hot_level = _fixed_on((int(c["fixed_pattern_seed"]), Ny, Nx),
+                                           flat, hot_u, hot_level, dev, precision)
     signal = expected_adu.clone()
     if poisson and not quiet:
         ok = (variance_adu > 0) & (expected_adu > 0)
@@ -285,20 +327,18 @@ def apply_noise(
                           torch.zeros_like(safe))
         signal = torch.poisson(lam, generator=frame_rng) * per
 
-    flat = torch.randn((Ny, Nx), generator=fixed, dtype=torch.float64)
     if c["flatfield_sigma"] and not quiet:
         signal = signal * (1.0 + float(c["flatfield_sigma"]) * flat).clamp_min(0.0)
     frame = signal + float(c["offset_adu"])
     if c["read_noise_adu"] and not quiet:
         frame = frame + float(c["read_noise_adu"]) * torch.randn(
-            (Ny, Nx), generator=frame_rng, dtype=torch.float64)
+            (Ny, Nx), generator=frame_rng, dtype=precision, device=dev)
 
     sat = float(c["saturation_adu"])
     if c["dtype"] != "float32":
         sat = float(min(math.floor(sat), np.iinfo(c["dtype"]).max))
-    u = torch.rand((Ny, Nx), generator=fixed, dtype=torch.float64)
-    level = torch.rand((Ny, Nx), generator=fixed, dtype=torch.float64)
     if not quiet:
+        u, level = hot_u, hot_level
         hot = u < float(c["hot_pixel_fraction"])
         frame[hot] = sat * (0.2 + 0.8 * level[hot])
         dead = u > 1.0 - float(c["dead_pixel_fraction"])
@@ -306,10 +346,10 @@ def apply_noise(
 
     mean_z = 0.0 if quiet else float(c["zingers_per_frame"])
     if mean_z > 0:
-        n = int(torch.poisson(torch.tensor([mean_z], dtype=torch.float64),
+        n = int(torch.poisson(torch.tensor([mean_z], dtype=torch.float64, device=dev),
                               generator=frame_rng)[0])
         for _ in range(n):
-            r = torch.rand(5, generator=frame_rng, dtype=torch.float64).tolist()
+            r = torch.rand(5, generator=frame_rng, dtype=torch.float64, device=dev).tolist()
             x0, y0 = r[0] * (Nx - 1), r[1] * (Ny - 1)
             length = 1 + int(r[2] ** 3 * 12)
             ang = r[3] * 2 * math.pi
@@ -323,7 +363,9 @@ def apply_noise(
     n_sat = int(((frame >= sat) & ~mask).sum())
     frame = frame.clamp(0.0, sat)
     frame[mask] = float(c["mask_value_adu"])
-    arr = frame.numpy()
+    if return_tensor:                       # digitised, still on the device
+        return (frame if c["dtype"] == "float32" else frame.round()), n_sat
+    arr = frame.cpu().numpy()
     if c["dtype"] == "float32":
         return arr.astype(np.float32), n_sat
     return np.rint(arr).astype(c["dtype"]), n_sat

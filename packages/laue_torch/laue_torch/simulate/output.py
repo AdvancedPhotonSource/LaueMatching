@@ -60,6 +60,8 @@ def save_result(result, path) -> Path:
             for name in ("expected_adu", "bragg_adu", "background_adu"):
                 truth.create_dataset(name, data=getattr(result, name),
                                      compression="lzf")
+        if out["truth_images"] and getattr(result, "tds_adu", None) is not None:
+            truth.create_dataset("tds_adu", data=result.tds_adu, compression="lzf")
         if result.per_crystal_bragg_adu is not None and len(result.per_crystal_bragg_adu):
             truth.create_dataset("per_crystal_bragg_adu",
                                  data=result.per_crystal_bragg_adu, compression="lzf")
