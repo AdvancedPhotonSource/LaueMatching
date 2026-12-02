@@ -1,5 +1,8 @@
 # Laue Handbook — survey → index → analyse → report
 
+**Simulating frames or training data instead?** Use [`SIMULATE.md`](SIMULATE.md); the phases
+below are for measured data.
+
 **Use this doc to start a fresh chat on a Laue dataset this pipeline has never seen.**
 Paste it in, then give one line:
 

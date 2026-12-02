@@ -410,6 +410,8 @@ free number (or a letter suffix beside its family) and none is ever renumbered.
     while picking up faint ones is not describing that frame, whatever the map looks like.
 
 38. **A SIMULATED frame is transposed relative to a real one, and it does not fail loudly.**
+    This is about the differentiable renderer; `laue_torch.simulate` (0.2.0 and later) writes
+    `image[row, column]` with `/entry1/axis_order` = `YX` (`SIMULATE.md`).
     `laue_torch` splats into `img[X, Y]`; every real beamline frame, every background built
     from them, and the indexer's own reader are `image[row, col]`. `laue-torch` writes its
     output to **`/entry1/data/data`** — the exact dataset the indexer reads — so a simulated

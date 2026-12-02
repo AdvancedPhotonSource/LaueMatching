@@ -4,6 +4,10 @@ Simulates Laue detector frames from crystal orientations (with spread, bending
 and strain), an incident spectrum (white or pink), and a detector model (point
 spread function, background, noise). Every frame comes with its ground truth.
 
+This page is the reference. For a step-by-step walk through, including how to
+check the simulator against your own frames, see
+[`manuals/laue/SIMULATE.md`](../manuals/laue/SIMULATE.md).
+
 **Status.** Physics-based, and checked against analytic and independent software
 references (see [Checks](#checks)). Against measured data only **spot positions**
 have been tested, on one APS 34-ID-E silicon calibrant frame. Relative
@@ -524,7 +528,7 @@ dataset:
     spectrum: {e_min_keV: {uniform: [8, 12]}, e_max_keV: {uniform: [26, 32]}}   # keys of your spectrum type
     # pose jitter in the form your detector block uses: distance/centre ...
     detector: {distance_mm_sigma: 2.0, beam_center_px_sigma: 3.0}
-    # ... or, for a P_m / R_rodrigues_rad pose (34ide template):
+    # ... or, for a P_m / R_rodrigues_rad pose (34ide and reflection templates):
     # detector: {P_mm_sigma: 0.5, R_rad_sigma: 0.002}
 ```
 

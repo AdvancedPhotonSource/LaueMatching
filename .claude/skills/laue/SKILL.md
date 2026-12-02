@@ -2,7 +2,9 @@
 name: laue
 description: >-
   Take a Laue microdiffraction dataset from an experiment folder to an indexed,
-  null-gated grain map and a report: survey the raster, decide what science is
+  null-gated grain map and a report, OR simulate Laue detector frames and
+  AI training datasets (laue_torch.simulate, laue-simulate,
+  laue-simulate-batch). Indexing side: survey the raster, decide what science is
   askable, configure the material, index (sharded across GPUs), analyse against
   a measured null, and report. Use when asked to index, analyse or diagnose a
   Laue / polychromatic / white-beam microdiffraction scan, when handed a raster
@@ -23,7 +25,30 @@ description: >-
 **This skill is a pointer, not the procedure.** The procedure is a doc set in this
 repository so it lives beside the code it cites and stays usable without this skill.
 
-## Start here
+## Simulating instead of indexing?
+
+If the request is to **make** frames (a forward simulation, synthetic or training data, "what
+would this crystal look like"), read **`manuals/laue/SIMULATE.md`** and follow it in order. The
+indexing phases below do not apply. The key reference is `docs/laue-simulate.md`.
+
+When helping someone with a simulation:
+
+- Check what is installed first (`pip show laue-torch midas-hkls`); the guide needs laue-torch
+  0.3.0 or later. Do not edit the package to make a run pass.
+- Do not invent geometry, spectrum, material setting, elastic constants, block size or detector
+  noise. Take them from the user's files or ask, and say which values are still template values.
+- Run the real-frame overlay check (step 5) before generating a dataset, **look at
+  `overlay.png`**, and compare the match count with its random-orientation chance level.
+- Run a pilot, look at the frames, read the warnings, and give the time and disk estimate before
+  starting a large run. Check GPU use first on a shared machine.
+- Convert orientations with `laue_torch.io.load_orientations` (LaueMatching) or the LaueGo
+  conversion in step 5. Do not pass another program's Euler angles through.
+- Say plainly that only spot **positions** have been checked against measured data. Intensities,
+  extinction and thermal diffuse scattering are model values.
+- `laue_torch.simulate` writes `image[row, column]`. The transposed-frame trap below
+  (invariant 38) is about the older differentiable renderer.
+
+## Start here (indexing and analysis)
 
 Read **`manuals/laue/README.md`** — the spine: scope gate, install gate, halt
 conditions, the invariant index (full text in `INVARIANTS.md`), a worked example and done-means. The seven phases open as you
@@ -156,7 +181,8 @@ degrees.
    The glossary is `INVARIANTS.md` invariant 15b. Read the code that writes a column before
    trusting its name.
 
-8. **A simulated `laue_torch` frame is transposed** relative to a real one. Verify any
+8. **A frame rendered by `laue_torch`'s differentiable forward model is transposed** relative
+   to a real one (`laue_torch.simulate` frames are not). Verify any
    synthetic control against its own truth orientation (count hits on the frame as written
    and transposed) before using it to calibrate anything. Invariant 38.
 
