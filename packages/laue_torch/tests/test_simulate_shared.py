@@ -653,11 +653,28 @@ def test_a_params_file_is_expanded_into_the_dataset(tmp_path):
     cfg["materials"] = {"Ni": {"space_group": 225, "lattice_nm": [0.35238] * 3 + [90] * 3,
                                "atoms": ["Ni 0 0 0 1.0 0.4"]}}
     cfg["dataset"]["grains"]["materials"] = ["Ni"]
-    generate_dataset(cfg, tmp_path / "d", progress=False)
+    generate_dataset(copy.deepcopy(cfg), tmp_path / "d", progress=False)
     assert "P_m" in (tmp_path / "d" / "variants.json").read_text()
     (tmp_path / "p.txt").write_text(text.replace("Ehi 30", "Ehi 22"))
     with pytest.raises(ValueError, match="different config"):
         generate_dataset(cfg, tmp_path / "d", progress=False)
+    # and an edit while a run is going stops it, like an edit of any other input
+    from laue_torch.simulate import batch
+
+    (tmp_path / "p.txt").write_text(text)
+    emit = batch._shared_batch
+
+    def edit_then_render(*args):
+        (tmp_path / "p.txt").write_text(text.replace("Ehi 30", "Ehi 18"))
+        return emit(*args)
+
+    batch._shared_batch = edit_then_render
+    try:
+        with pytest.raises(RuntimeError, match="changed during the run"):
+            generate_dataset(copy.deepcopy(cfg), tmp_path / "e", workers_per_device=1, progress=False)
+    finally:
+        batch._shared_batch = emit
+    assert not list((tmp_path / "e").glob("shard_*.h5"))
 
 
 def test_orientation_samples_and_phonon_offsets_are_not_paired_by_construction(monkeypatch):

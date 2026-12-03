@@ -188,7 +188,7 @@ def _independent_frame(pool: _Pool, ds: dict, i: int, fr: dict):
 
 
 def _write_shard(k: int, out: Path, ds: dict, variants: list, device: str, state: dict,
-                 stamp: str) -> float:
+                 stamp: str, inputs: dict) -> float:
     """Make shard ``k`` (atomically). ``state`` caches simulators per worker."""
     from .. import __version__
     from .writer import ShardWriter, prepare_images, transform_table
@@ -212,37 +212,45 @@ def _write_shard(k: int, out: Path, ds: dict, variants: list, device: str, state
                           "store": json.dumps(store), "config_hash": stamp},
                          wanted=_parent_alive)
 
-    def emit(i, fr, images, info):
-        warn_counts: dict = {}
-        for w in info.get("warnings", []):
-            w = _NUMBER.sub("#", w)                    # frames differ only in the numbers
-            warn_counts[w] = warn_counts.get(w, 0) + 1
-        tables = {}
-        for name in ("spots", "peaks"):
-            tab = dict(info[name])
-            if "material" in tab:
-                tab["material"] = np.array([materials.index(m) for m in tab["material"]], np.int8)
-            tables[name] = transform_table(tab, store)
-        scalars = dict(seed=ds["seed"] + i, variant=fr["variant"], n_grains=len(fr["crystals"]),
-                       n_spots=len(tables["spots"]["h"]), intensity_scale=info["intensity_scale"],
-                       saturated_pixels=info["saturated_pixels"],
-                       n_warnings=len(info.get("warnings", [])),
-                       peak_counts_adu=fr["peak_counts_adu"],
-                       background_constant_adu=fr["background_constant_adu"],
-                       read_noise_adu=fr["read_noise_adu"])
-        writer.add(i - first, prepare_images(images, store, image_dtype), scalars,
-                   json.dumps(fr["crystals"], separators=(",", ":")), info["orientations"],
-                   tables["spots"], tables["peaks"], warn_counts)
+    try:
+        def emit(i, fr, images, info):
+            warn_counts: dict = {}
+            for w in info.get("warnings", []):
+                w = _NUMBER.sub("#", w)                    # frames differ only in the numbers
+                warn_counts[w] = warn_counts.get(w, 0) + 1
+            tables = {}
+            for name in ("spots", "peaks"):
+                tab = dict(info[name])
+                if "material" in tab:
+                    tab["material"] = np.array([materials.index(m) for m in tab["material"]], np.int8)
+                tables[name] = transform_table(tab, store)
+            scalars = dict(seed=ds["seed"] + i, variant=fr["variant"], n_grains=len(fr["crystals"]),
+                           n_spots=len(tables["spots"]["h"]), intensity_scale=info["intensity_scale"],
+                           saturated_pixels=info["saturated_pixels"],
+                           n_warnings=len(info.get("warnings", [])),
+                           peak_counts_adu=fr["peak_counts_adu"],
+                           background_constant_adu=fr["background_constant_adu"],
+                           read_noise_adu=fr["read_noise_adu"])
+            writer.add(i - first, prepare_images(images, store, image_dtype), scalars,
+                       json.dumps(fr["crystals"], separators=(",", ":")), info["orientations"],
+                       tables["spots"], tables["peaks"], warn_counts)
 
-    if shared:
-        size = _batch_size(ds, device)
-        for a in range(0, n, size):
-            for item in _shared_batch(pool, ds, _draws(frames[a:a + size], ds, limit), True):
-                emit(*item)
-    else:
-        for i, fr in _draws(frames, ds, limit):
-            emit(i, fr, *_independent_frame(pool, ds, i, fr))
-    writer.close()
+        if shared:
+            size = _batch_size(ds, device)
+            for a in range(0, n, size):
+                for item in _shared_batch(pool, ds, _draws(frames[a:a + size], ds, limit), True):
+                    emit(*item)
+        else:
+            for i, fr in _draws(frames, ds, limit):
+                emit(i, fr, *_independent_frame(pool, ds, i, fr))
+        changed = _changed_inputs(inputs)
+        if changed:
+            raise RuntimeError(f"input files changed during the run: {', '.join(changed)}. This shard "
+                               f"was not written; do not edit inputs while a dataset is being made")
+        writer.close()
+    except BaseException:
+        writer.abort()
+        raise
     return time.time() - t0
 
 
@@ -275,8 +283,16 @@ def iter_batches(config, device: str = "cpu", batch_frames: Optional[int] = None
         i = idx[-1] + 1
 
 
+def _next_shard(todo: list, taken) -> Optional[int]:
+    """The next shard of ``todo`` nobody has taken (``taken`` is a shared counter)."""
+    with taken.get_lock():
+        i = taken.value
+        taken.value = i + 1
+    return todo[i] if i < len(todo) else None
+
+
 def _worker(rank: int, device: str, threads: int, out: str, ds_raw: dict, materials: dict,
-            variants: list, tasks, results, stamp: str) -> None:
+            variants: list, todo: list, taken, results, stamp: str, inputs: dict) -> None:
     try:
         import torch
 
@@ -287,11 +303,11 @@ def _worker(rank: int, device: str, threads: int, out: str, ds_raw: dict, materi
         _check_against_config(ds, ds_raw, variants[0])      # resolved exactly as the parent did
         state: dict = {}
         while True:
-            k = tasks.get()
+            k = _next_shard(todo, taken)
             if k is None or not _parent_alive():
                 break
             try:
-                sec = _write_shard(k, Path(out), ds, variants, device, state, stamp)
+                sec = _write_shard(k, Path(out), ds, variants, device, state, stamp, inputs)
                 results.put(("done", k, sec))
             except Exception:
                 results.put(("error", k, traceback.format_exc()))
@@ -383,6 +399,50 @@ def _dry_run(ds: dict, variants: list, frames: int = 32) -> None:
             resolve_crystal(c, sim.cfg["materials"], n)
 
 
+def _recorded_hash(meta: Path) -> Optional[str]:
+    """The config hash in ``dataset_config.json``, or ``None`` if it cannot be read."""
+    try:
+        return str(json.loads(meta.read_text())["hash"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+
+
+def _sha256(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _changed_inputs(inputs: dict) -> list:
+    """The files of ``inputs`` (path -> SHA-256) that no longer have that content."""
+    return [path for path, digest in inputs.items()
+            if not Path(path).is_file() or _sha256(path) != digest]
+
+
+def _inputs_as_named(raw: dict) -> dict:
+    """Like :func:`_file_digests`, but keyed by the paths as the config names them
+    (a symlink stays a symlink), which is what the renderer opens. Pointing such
+    a link somewhere else during a run is then noticed."""
+    base = Path(raw.get("_base_dir", "."))
+    out = {}
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, v in node.items():
+                if key in ("file", "cif", "orientation_list") and isinstance(v, str) and (base / v).is_file():
+                    out[str(base / v)] = _sha256(base / v)
+                else:
+                    walk(v)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                walk(v)
+
+    walk({k: v for k, v in raw.items() if k != "_base_dir"})
+    return out
+
+
 def _file_digests(raw: dict) -> dict:
     """SHA-256 of every file the frame config names (CIF, spectrum table, PSF
     and background images), so that editing one is a different dataset."""
@@ -424,13 +484,19 @@ def _prepare(config, frames=None, seed=None, mode=None, batch_frames=None) -> tu
     from .config import expand_params_file
 
     # expanded now: the dataset's identity and variants.json must hold what a
-    # params file says, not only its name
+    # params file says, not only its name. Its digest is taken first, so that an
+    # edit during the run is noticed like one of any other input.
+    named = raw.get("params_file")
+    params_input = {}
+    if named is not None and (Path(base) / named).is_file():
+        params_input[str(Path(base) / named)] = _sha256(Path(base) / named)
     expand_params_file(raw, base)
     raw["_base_dir"] = str(base)
     if "materials" not in raw:
         raise ValueError("the config needs materials")
     ds = parse_dataset(ds_raw, raw["materials"])
     _check_against_config(ds, ds_raw, raw)
+    ds["params_input"] = params_input
     return ds, make_variants(raw, ds), raw, ds_raw
 
 
@@ -476,20 +542,31 @@ def _generate(config, out_dir, devices, workers_per_device, threads, frames, see
     # the batch size (frames do not depend on it, so a smaller one may resume)
     same = dict(raw, _base_dir=str(Path(raw["_base_dir"]).resolve()))
     content = {k: v for k, v in ds_raw.items() if k != "batch_frames"}
+    import midas_hkls
+
+    inputs = _file_digests(raw)
     stamp = hashlib.sha256(_canonical({"c": same, "d": content, "v": __version__,
+                                       "midas_hkls": midas_hkls.__version__,
                                        # (the first material is the default fluorescer)
                                        "order": list(raw["materials"]),
-                                       "files": _file_digests(raw)}).encode()).hexdigest()[:16]
+                                       "files": inputs}).encode()).hexdigest()[:16]
+    # during the run, also watch the names themselves (links) and the params file,
+    # whose content is already part of the identity
+    inputs = {**inputs, **_inputs_as_named(raw), **ds["params_input"]}
     meta = out / "dataset_config.json"
-    if (meta.exists() and json.loads(meta.read_text())["hash"] != stamp
+    if (meta.exists() and _recorded_hash(meta) != stamp
             and any(out.glob("shard_*.h5"))):          # with no shards nothing is at stake
         if not overwrite:
-            raise ValueError(f"{out} holds a dataset made from a different config; use a new "
-                             f"folder or --overwrite (which removes its shards)")
+            what = ("an unreadable dataset_config.json" if _recorded_hash(meta) is None
+                    else "a dataset made from a different config")
+            raise ValueError(f"{out} holds {what}; use a new folder or --overwrite (which "
+                             f"removes its shards)")
         for p in list(out.glob("shard_*.h5")) + list(out.glob("shard_*.part")) + list(
                 out.glob("manifest.csv")):
             p.unlink()
-    meta.write_text(json.dumps({"hash": stamp, "config": raw, "dataset": ds_raw}, indent=1, default=str))
+    tmp = meta.with_name(f"{meta.name}.{os.getpid()}.part")     # never leave a half-written record
+    tmp.write_text(json.dumps({"hash": stamp, "config": raw, "dataset": ds_raw}, indent=1, default=str))
+    os.replace(tmp, meta)
     (out / "variants.json").write_text(json.dumps(variants, indent=1, default=str))
 
     n_shards = -(-ds["frames"] // ds["shard_size"])
@@ -515,21 +592,19 @@ def _generate(config, out_dir, devices, workers_per_device, threads, frames, see
             torch.set_num_threads(threads)
             state: dict = {}
             for k in todo:
-                _write_shard(k, out, ds, variants, plan[0], state, stamp)
+                _write_shard(k, out, ds, variants, plan[0], state, stamp, inputs)
                 done_frames += min((k + 1) * ds["shard_size"], ds["frames"]) - k * ds["shard_size"]
                 if progress:
                     logger.info("shard %d done (%d/%d frames, %.1f frames/s)", k, done_frames,
                                 ds["frames"], done_frames / (time.time() - t0))
         else:
             ctx = mp.get_context("spawn")
-            tasks, results = ctx.Queue(), ctx.Queue()
-            for k in todo:
-                tasks.put(k)
-            for _ in plan:
-                tasks.put(None)
+            # a counter, not a queue of shard numbers: a queue is bounded (32767
+            # on macOS) and unread entries kept a failed run from exiting
+            taken, results = ctx.Value("q", 0), ctx.Queue()
             procs = [ctx.Process(target=_worker, args=(r, dev, threads, str(out), ds_raw,
-                                                        raw["materials"], variants, tasks, results,
-                                                        stamp))
+                                                        raw["materials"], variants, todo, taken,
+                                                        results, stamp, inputs))
                      for r, dev in enumerate(plan)]
             for p in procs:
                 p.start()
@@ -559,6 +634,10 @@ def _generate(config, out_dir, devices, workers_per_device, threads, frames, see
     if wrong:
         raise RuntimeError(f"shards {wrong[:5]} are missing or were written by another run (is "
                            f"an earlier one still alive?); run the command again")
+    changed = _changed_inputs(inputs)
+    if changed:
+        raise RuntimeError(f"input files changed during the run: {', '.join(changed)}; run again "
+                           f"with the files left alone (--overwrite remakes the shards)")
     _write_manifest(out, n_shards)
     for text, n in sorted(_warning_summary(out, n_shards).items(), key=lambda kv: -kv[1])[:8]:
         logger.warning("%d frames: %s", n, text[:300])

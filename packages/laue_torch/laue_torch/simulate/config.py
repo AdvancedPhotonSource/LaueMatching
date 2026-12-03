@@ -399,9 +399,9 @@ def _absolute_files(cfg: dict, base: Path) -> None:
 
     for mat in cfg.get("materials", {}).values():
         fix(mat, "cif")
-    fix(cfg.get("beam", {}).get("spectrum"), "file")
-    fix(cfg.get("detector", {}).get("psf"), "file")
-    fix(cfg.get("background", {}).get("image"), "file")
+    fix((cfg.get("beam") or {}).get("spectrum"), "file")
+    fix((cfg.get("detector") or {}).get("psf"), "file")
+    fix((cfg.get("background") or {}).get("image"), "file")
     for crystal in cfg.get("crystals", []):
         fix(crystal, "orientation_list")
 

@@ -63,7 +63,8 @@ _NCOL = 16
 # plane) are ignored
 _FAR = 100.0
 # random-stream tags (seeds are derived, so streams never coincide)
-_S_CRYSTAL, _S_BACKGROUND, _S_FRAME, _S_TDS, _S_PAIR = 1, 2, 3, 4, 5
+_S_CRYSTAL, _S_BACKGROUND, _S_FRAME, _S_TDS, _S_PAIR, _S_PICK = 1, 2, 3, 4, 5, 6
+_POINT_TEST_MAX_RAD = 0.1      # widest rotation for the sampled diffuse-node test
 
 # config entries that are used when the Simulator is built; changing them on
 # ``sim.cfg`` afterwards would be silently ignored, so it is an error
@@ -118,6 +119,15 @@ class SimulationResult:
         from .output import save_result
 
         return save_result(self, path)
+
+
+def _pick_by_weight(weight: Tensor, rows: int, offset: float) -> Tensor:
+    """``rows`` sample indices, each sample drawn in proportion to its weight
+    (systematic sampling: sample ``i`` appears ``rows * weight[i]`` times, to
+    within one). ``offset`` in [0, 1) sets the phase."""
+    cum = torch.cumsum(weight, 0)
+    at = (torch.arange(rows, dtype=torch.float64, device=weight.device) + offset) / rows * cum[-1]
+    return torch.searchsorted(cum, at, right=True).clamp_max(len(weight) - 1)
 
 
 class Simulator:
@@ -280,6 +290,9 @@ class Simulator:
         Reciprocal points on a few shells around each node are tested against
         the energy band and the detector cone; the shells are widened by the
         rotation the samples can add. A node is kept when any test point lands.
+        When the samples span widely different orientations the shells are too
+        large for a few points to find every contribution, so only the strict
+        bounds are applied (slower, loses nothing).
         """
         dev = self.device
         U0 = torch.as_tensor(spec.U0, dtype=torch.float64, device=dev)
@@ -321,6 +334,9 @@ class Simulator:
                      & (torch.arccos((kf0 @ axis).clamp(-1, 1)) <= cone + 2.0 * alpha))
             which = torch.nonzero(maybe).reshape(-1)
             if which.numel() == 0:
+                continue
+            if m["d_ori"] > _POINT_TEST_MAX_RAD:
+                keep.append(which + lo)
                 continue
             g, rad = g[which], rad[which]
             Q = g[:, None, :] + rad[:, None, None] * pts[None]
@@ -813,8 +829,16 @@ class Simulator:
         n_lat = len(phase.space_group.lattice_translations())
         tds = TDS(ccfg["tds"], phase.volume_A3, n_lat, dev)
         rows = tds.rays
-        idx = torch.arange(rows, device=dev) % samples.n
-        w = samples.weight[idx]
+        if not torch.allclose(samples.weight, samples.weight[:1], rtol=1e-9, atol=0.0):
+            # a weighted orientation_list: taking the first samples can miss the
+            # heavy rows or give them one wave vector, so pick samples in
+            # proportion to their weight
+            idx = _pick_by_weight(samples.weight, rows,
+                                  np.random.default_rng(_stream(seed, _S_PICK, ci)).random())
+            w = torch.ones(rows, dtype=torch.float64, device=dev)
+        else:
+            idx = torch.arange(rows, device=dev) % samples.n
+            w = samples.weight[idx]
         pick = lambda t: None if t is None else t[idx]
         s_d = Samples(U=samples.U[idx], weight=w / w.sum(), strain=pick(samples.strain),
                       xy_um=samples.xy_um[idx], u_depth=samples.u_depth[idx],

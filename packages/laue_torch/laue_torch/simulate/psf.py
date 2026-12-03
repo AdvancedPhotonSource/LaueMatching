@@ -83,6 +83,8 @@ def _sampled(radius: int, s: int, profile, sub: int = _SUB) -> np.ndarray:
 def build_psf(cfg: dict, oversample: int, base_dir: Path) -> PSF:
     """Build the PSF from the ``detector.psf`` config block."""
     s = int(oversample)
+    if not isinstance(cfg, dict):
+        raise ValueError("detector.psf must be a mapping (leave it out for the default)")
     kind = cfg.get("type", "gaussian")
     allowed = {
         "gaussian": {"sigma_px", "fwhm_px"},
@@ -157,6 +159,8 @@ def build_psf(cfg: dict, oversample: int, base_dir: Path) -> PSF:
     img = np.clip(img, 0, None)
     if img.ndim != 2 or img.sum() <= 0:
         raise ValueError(f"PSF image {path} must be a 2-D array with positive sum")
+    if cfg.get("kernel_pixels_per_detector_pixel") is None:
+        raise ValueError("detector.psf (image) needs kernel_pixels_per_detector_pixel")
     m = float(cfg["kernel_pixels_per_detector_pixel"])
     yy, xx = np.mgrid[0:img.shape[0], 0:img.shape[1]]
     cy = float((img * yy).sum() / img.sum())

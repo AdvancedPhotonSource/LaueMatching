@@ -96,11 +96,8 @@ class TDS:
         """``n`` quasi-random ``q`` vectors (crystal frame, 1/nm) and ``Gamma^{-1}(q^)``."""
         from midas_hkls import christoffel_inverse
 
-        if n == 1:
-            u = torch.full((1, 3), 0.5, dtype=torch.float64)
-        else:
-            u = torch.quasirandom.SobolEngine(3, scramble=True, seed=int(seed)).draw(
-                n, dtype=torch.float64).clamp(1e-7, 1 - 1e-7)
+        u = torch.quasirandom.SobolEngine(3, scramble=True, seed=int(seed)).draw(
+            n, dtype=torch.float64).clamp(1e-7, 1 - 1e-7)
         z = 2.0 * u[:, 1] - 1.0
         phi = 2.0 * math.pi * u[:, 2]
         s = torch.sqrt((1.0 - z * z).clamp_min(0))

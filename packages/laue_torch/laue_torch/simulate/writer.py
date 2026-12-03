@@ -152,6 +152,13 @@ class ShardWriter:
             raise RuntimeError("the shard writer failed") from self._error
         self._q.put((j, images, scalars, params_json, orientations, spots, peaks, warnings or {}))
 
+    def abort(self) -> None:
+        """Give up on this shard: stop the thread and remove the unfinished file."""
+        if self._thread.is_alive():
+            self._q.put(None)
+            self._thread.join()
+        self.part.unlink(missing_ok=True)
+
     def close(self) -> None:
         self._q.put(None)
         self._thread.join()

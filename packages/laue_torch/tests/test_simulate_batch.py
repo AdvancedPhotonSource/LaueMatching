@@ -335,3 +335,201 @@ def test_tabulated_attenuation_equals_direct_evaluation():
 def test_mixed_device_kinds_are_refused(tmp_path):
     with pytest.raises(ValueError, match="one kind"):
         generate_dataset(batch_config(), tmp_path, devices=["cpu", "cuda:0"], progress=False)
+
+
+# ── defects found in the review of 0.3.0 ──────────────────────────────────
+
+def _run_with_file_size_limit(tmp_path, workers, **ds):
+    """The batch command in its own process, where no file may exceed 64 kB, so
+    every shard write fails."""
+    import subprocess
+    import sys
+
+    import yaml
+
+    resource = pytest.importorskip("resource")
+    cfg = batch_config(**ds)
+    cfg["detector"]["n_pixels"] = [160, 120]
+    path = tmp_path / "batch.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    limit = lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
+    return subprocess.run([sys.executable, "-m", "laue_torch.simulate.batch", str(path), "-o",
+                           str(tmp_path / "out"), "--devices", "cpu", "--workers-per-device",
+                           str(workers), "--mode", "shared", "--batch-frames", "2"],
+                          preexec_fn=limit, capture_output=True, text=True, timeout=180)
+
+
+@pytest.mark.parametrize("workers, frames", [(2, 40000), (1, 4)])
+def test_a_failing_writer_ends_the_command_with_an_error(tmp_path, workers, frames):
+    # many shards: queueing their numbers used to hang, before any work above
+    # 32767 on macOS, and at exit once the workers were gone
+    done = _run_with_file_size_limit(tmp_path, workers, frames=frames, shard_size=1)
+    assert done.returncode != 0, done.stderr[-2000:]
+    # in a single process HDF5 itself may crash at exit after a write it could
+    # not flush (plain h5py does too), after the error has been reported
+    if workers > 1:
+        assert done.returncode == 1, (done.returncode, done.stderr[-2000:])
+    else:       # a stopped worker may leave its unfinished file; the next run removes it
+        assert not list((tmp_path / "out").glob("shard_*.part"))
+    assert "writer failed" in done.stderr
+    assert not list((tmp_path / "out").glob("shard_*.h5"))
+
+
+def test_an_input_file_edited_during_a_run_is_refused(tmp_path, monkeypatch):
+    from laue_torch.simulate import batch
+
+    bg = tmp_path / "bg.npy"
+    np.save(bg, np.full((120, 160), 5.0))
+    cfg = batch_config(frames=4, shard_size=2)
+    cfg["background"] = {"image": {"file": str(bg)}}
+    render = batch._independent_frame
+
+    def edit_after_first_shard(pool, ds, i, fr):
+        if i == 2:
+            np.save(bg, np.full((120, 160), 500.0))
+        return render(pool, ds, i, fr)
+
+    monkeypatch.setattr(batch, "_independent_frame", edit_after_first_shard)
+    out = tmp_path / "d"
+    with pytest.raises(RuntimeError, match="changed during the run"):
+        generate_dataset(cfg, out, workers_per_device=1, progress=False)
+    assert [p.name for p in sorted(out.glob("shard_*"))] == ["shard_00000.h5"]
+
+
+def test_empty_blocks_and_missing_const_values(tmp_path):
+    cfg = batch_config(frames=2)
+    cfg["background"] = None
+    cfg["dataset"].pop("background")
+    generate_dataset(cfg, tmp_path / "d", progress=False)
+    assert len(ShardDataset(tmp_path / "d")) == 2
+    for value in (None, float("nan"), "nan", "inf"):
+        with pytest.raises(ValueError, match="const"):
+            compile_dist({"const": value}, "t")
+
+
+def test_a_half_written_dataset_record(tmp_path):
+    out = tmp_path / "d"
+    generate_dataset(batch_config(frames=2), out, progress=False)
+    (out / "dataset_config.json").write_text('{"hash": "ab')
+    with pytest.raises(ValueError, match="unreadable"):
+        generate_dataset(batch_config(frames=2), out, progress=False)
+    generate_dataset(batch_config(frames=2), out, overwrite=True, progress=False)
+    assert len(ShardDataset(out)) == 2
+
+
+def test_diffuse_rays_fewer_than_weighted_orientations():
+    from laue_torch.simulate.engine import _pick_by_weight
+
+    w = torch.ones(1000, dtype=torch.float64)
+    w[700] = 999.0                                     # half of the weight in one row
+    w /= w.sum()
+    for offset in (0.0, 0.5, 0.999):
+        idx = _pick_by_weight(w, 100, offset)
+        assert len(idx) == 100 and int((idx == 700).sum()) in (49, 50, 51)
+    many = torch.cat([_pick_by_weight(w, 7, (k + 0.5) / 400) for k in range(400)])
+    assert abs(float((many == 700).double().mean()) - float(w[700])) < 0.01
+
+
+def test_a_single_diffuse_ray_is_random():
+    from laue_torch.simulate.tds import TDS, parse_tds
+
+    tds = TDS(parse_tds({"temperature_K": 300, "elastic_GPa": NI}, 0), 43.8, 4, "cpu")
+    a, b = tds.draw(1, 1)[0], tds.draw(1, 2)[0]
+    assert not torch.allclose(a, b)
+
+
+def test_a_writer_that_fails_after_the_last_frame_raises(tmp_path):
+    import threading
+
+    from laue_torch.simulate.writer import ShardWriter
+
+    store = {"compression": "none", "format": "dense", "bin": 1, "roi": None, "dtype": "float32"}
+    writer = ShardWriter(tmp_path / "shard_00000.h5", 1, store, 1, {"unstorable": object()})
+    seen = []
+
+    def close():
+        try:
+            writer.close()
+        except RuntimeError as exc:
+            seen.append(str(exc))
+
+    t = threading.Thread(target=close, daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive() and seen and "writer failed" in seen[0]
+
+
+def test_resume_notices_an_edited_cif_and_lone_mosaic_keys_are_refused(tmp_path):
+    cif = tmp_path / "ni.cif"
+    text = """data_Ni
+_cell_length_a 3.5238
+_cell_length_b 3.5238
+_cell_length_c 3.5238
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'F m -3 m'
+_symmetry_Int_Tables_number 225
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+Ni1 Ni 0 0 0 1
+"""
+    cif.write_text(text)
+    cfg = batch_config(frames=2)
+    cfg["materials"] = {"Ni": {"cif": str(cif)}}
+    try:
+        generate_dataset(cfg, tmp_path / "d", progress=False)
+    except ImportError:
+        pytest.skip("no CIF reader installed")
+    cif.write_text(text.replace("3.5238", "3.6000"))
+    with pytest.raises(ValueError, match="different config"):
+        generate_dataset(cfg, tmp_path / "d", progress=False)
+    for lone in ({"mosaic_sigma_deg": 0.05}, {"path_um": 20.0}):
+        bad = batch_config()
+        bad["dataset"]["grains"]["extinction"] = {"block_um": 3.0, **lone}
+        with pytest.raises(ValueError, match="go together"):
+            generate_dataset(bad, tmp_path / "e", progress=False)
+
+
+def test_a_repointed_input_link_is_refused(tmp_path, monkeypatch):
+    import os
+
+    from laue_torch.simulate import batch
+
+    for name, level in (("v1.npy", 5.0), ("v2.npy", 500.0)):
+        np.save(tmp_path / name, np.full((120, 160), level))
+    link = tmp_path / "bg.npy"
+    try:
+        os.symlink("v1.npy", link)
+    except OSError:
+        pytest.skip("no symlinks here")
+    cfg = batch_config(frames=4, shard_size=2)
+    cfg["background"] = {"image": {"file": str(link)}}
+    render = batch._independent_frame
+
+    def repoint_after_first_shard(pool, ds, i, fr):
+        if i == 2:
+            link.unlink()
+            os.symlink("v2.npy", link)
+        return render(pool, ds, i, fr)
+
+    monkeypatch.setattr(batch, "_independent_frame", repoint_after_first_shard)
+    out = tmp_path / "d"
+    with pytest.raises(RuntimeError, match="changed during the run"):
+        generate_dataset(cfg, out, workers_per_device=1, progress=False)
+    assert [p.name for p in sorted(out.glob("shard_*"))] == ["shard_00000.h5"]
+
+
+def test_workers_share_out_every_shard_once():
+    import multiprocessing as mp
+
+    from laue_torch.simulate.batch import _next_shard
+
+    taken = mp.get_context("spawn").Value("q", 0)
+    todo = [3, 5, 8]
+    assert [_next_shard(todo, taken) for _ in range(5)] == [3, 5, 8, None, None]

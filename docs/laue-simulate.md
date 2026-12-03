@@ -226,7 +226,9 @@ A list; each entry is one grain, domain, layer or phase.
   `beam_y` it is the rotation per beam FWHM, so the streak has the beam's shape:
   flat for a top-hat beam, bell-shaped for a Gaussian one. A Gaussian `spread`
   can be added.
-- `orientation_list` is rendered exactly as listed. A coarse list gives beaded
+- `orientation_list` is rendered exactly as listed (thermal diffuse scattering,
+  which has its own `rays`, samples the list in proportion to the weights). A
+  coarse list gives beaded
   spots. The truth orientation and `nominal_*` positions refer to the
   highest-weight row (the first on ties), not to the mean.
 - `position_um` moves the diffracting volume but does not change its absorption,
@@ -362,6 +364,10 @@ crystals:
                         # accurate at the default but single pixels are grainy (tens of
                         # per cent): raise it if the diffuse image is a training target
 ```
+
+Crystals whose orientations differ by more than about 6 degrees (a wide list,
+spread or bend) trace every reflection that could contribute, which is much
+slower.
 
 Around every reciprocal-lattice node the acoustic phonons scatter first-order
 diffuse intensity `|F|² e^{-2M} k_B T Q·Γ⁻¹(q̂)·Q / (q² (2π)³)` per reciprocal
@@ -538,7 +544,15 @@ any frame can be regenerated alone. Changing the config in an existing folder is
 refused unless you pass `--overwrite` (which removes the shards only then;
 `--batch-frames` may be changed between runs). CPU and GPU runs differ in their noise, and so
 may two different GPU models: a noisy frame is reproducible on the same kind of
-device only.
+device only. A folder made with another laue-torch or midas-hkls version counts
+as a different config.
+
+Leave the input files (CIF, spectrum table, background, PSF, parameter file)
+alone while a dataset is being made: they are checked after every shard, and if
+one changed the shard is not written and the run stops. The check compares
+content, so a file changed and put back within one shard goes unnoticed, and
+data reached through an HDF5 external link or virtual dataset is not checked. In the `dataset:` block
+`extinction.mosaic_sigma_deg` is a number or distribution (not `"spread"`).
 
 Output folder: `shard_NNNNN.h5`, `manifest.csv` (one row per frame: seed, shard,
 variant, number of grains and spots, drawn settings, intensity scale, warnings),
@@ -584,52 +598,55 @@ tensors (ragged: `collate` keeps them as lists) and `orientations`.
 Throughput on one shared GPU host (NVIDIA H200 cards, 64 CPU cores, used with
 other users). Config: the 34-ID-E detector pose at 2048 × 2048, flat 5–30 keV
 beam, Ni, bulk sample with all grains at zero depth, 1 to 4 grains, extinction
-and thermal diffuse scattering each drawn on about half of the grains; noisy,
-Bragg and diffuse images written to node-local disk. Wall time to process exit,
-start-up included (flushing the files to disk afterwards took a few seconds
-more).
+and thermal diffuse scattering each drawn on about half of the grains,
+`max_samples: 50000`, `samples_per_resolution_element: 100`, `oversample: 2`
+(lighter than the defaults); noisy, Bragg and diffuse images written to
+node-local disk. Wall time to process exit, start-up included.
 
-| run | frames | frames/s | MB/frame |
+laue-torch 0.3.0, one H200, host load average 33 to 43. The rates depend on how
+busy the host is, so read the ranges as indicative:
+
+| run | frames | runs | frames/s to exit (flushed to disk) | MB/frame |
+|---|---|---|---|---|
+| independent, one worker, uncompressed | 192 | 6 | 1.16–1.43 | 25 |
+| independent, three workers on the GPU | 192 | 5 | 1.99–2.70 | 25 |
+| independent, four workers on the GPU | 192 (12 shards) | 2 | 2.54–3.13 | 25 |
+| shared, batch 16, uncompressed | 768 | 10 | 11.1–14.3 (9.4–12.5) | 25 |
+| shared, lzf | 384 | 1 | 6.9 (6.7) | 13 |
+| shared, bin 2 (float32 clean images) | 768 | 2 | 14.1–14.9 (12.5–13.3) | 12.6 |
+| shared, sparse Bragg and diffuse > 0.5 ADU, no noisy image | 768 | 2 | 8.7–9.8 (8.6–9.6) | 3.4 |
+| on the fly (`iter_batches`, warm, nothing written), no tables | 640 | 4 | 20.9–21.7 | 0 |
+| on the fly, with spot tables | 640 | 4 | 18.4–21.2 | 0 |
+
+A run never uses more workers than there are shards, so check the `workers:`
+line of the log. The two modes choose their sub-rays differently, so their ratio
+is not a comparison at equal work. By the middle values above, one shared worker
+was about 5 times four independent ones and about 11 times one.
+
+Several GPUs, measured on a build before the 0.3.0 release (single runs, each
+reproduced once within 15 %) and not re-measured since; the one-GPU rates of
+that build were higher than the released ones above:
+
+| run (2 H200 + 1 RTX PRO 6000) | frames | to exit / flushed to disk, frames/s | MB/frame |
 |---|---|---|---|
-| independent, one worker, lzf (its default) | 48 | 1.5 | 13 |
-| independent, one worker | 384 | 2.0–2.5 | 13–25 |
-| independent, four workers on one GPU, uncompressed | 96 | 3.4 | 25 |
-| shared, batch 16, one H200, uncompressed | 384 | 14–18 over reruns | 25 |
-| shared, lzf | 192–384 | 8 to 9 | 13 |
-| shared, bin 2 | 384 | 16 | 8.4 |
-| shared, sparse (image > 200, bragg and tds > 0.5 ADU) | 384 | 10 | 20 |
-| shared, 3 GPUs (2 H200 + 1 RTX PRO 6000) | 384 | 21 | 25 |
-| on the fly (`iter_batches`, warm, nothing written), one H200 | 320 | 25 | 0 |
-
-A later build (variance of spots and diffuse scattering on one grid), single
-runs, same config and host, each reproduced once within 15 %:
-
-| run | frames | to exit / flushed to disk, frames/s | MB/frame |
-|---|---|---|---|
-| shared, one H200 | 768 | 20 / 14 | 25 |
-| shared, 3 GPUs (2 H200 + 1 RTX PRO 6000) | 1536 | 45 / 25 | 25 |
-| same, bin 2 | 1536 | 50 / 35 | 8.4 |
-| same, sparse Bragg > 0.5 ADU and diffuse > 5 ADU, no noisy image | 1536 | 52 / 49 | 0.9 |
-| same, sparse with diffuse > 0.5 ADU | 1536 | 48 / 43 | 3.5 |
-| on the fly, three processes on the three GPUs, sum of their rates | 640 each | 85 to 96 | 0 |
+| shared, uncompressed | 1536 | 45 / 25 | 25 |
+| shared, bin 2 | 1536 | 50 / 35 | 8.4 |
+| shared, sparse Bragg > 0.5 ADU and diffuse > 5 ADU, no noisy image | 1536 | 52 / 49 | 0.9 |
+| shared, sparse with diffuse > 0.5 ADU | 1536 | 48 / 43 | 3.5 |
+| on the fly, three processes, sum of their rates | 640 each | 85 to 96 | 0 |
 
 Full dense frames are limited by the disk (about 650 MB/s on that node); small
-or no output scales with the number of GPUs. A sparse threshold is lossy: at
-5 ADU the diffuse images keep about two thirds of the summed intensity, but half
-of the frames with diffuse scattering keep under 1 % of theirs. Use 0.5 ADU or
-keep the diffuse image dense unless only strong diffuse features matter. In
-these runs more than a third of the frames hit `max_samples` (counted in the
-warnings); raise it if their spots must be smooth.
+or no output scales better with the number of GPUs. A sparse threshold is lossy:
+at 5 ADU the diffuse images keep about two thirds of the summed intensity, but
+half of the frames with diffuse scattering keep under 1 % of theirs. Use 0.5 ADU
+or keep the diffuse image dense unless only strong diffuse features matter.
 
-So on one GPU shared mode is roughly 6 to 8 times one independent worker at the
-same frame count, and about 4 times four of them. These are rates to process
-exit; with the files flushed to disk they are about a quarter lower. Writing is a large part of the cost (three GPUs gave
-only 1.3 times one). Two shared workers on one GPU did not help. Sparse output
-only pays for channels that are sparse: in these frames the Bragg image above
-0.5 ADU is 2 % of pixels (0.5 MB), but the noisy image above 200 ADU and the
-diffuse image above 0 are about 63 % of pixels. Store the Bragg image sparse,
-give the diffuse image a threshold (or leave it out), and keep the noisy image
-dense, or generate on the fly. Measure your own config.
+Two shared workers on one GPU did not help (earlier build). Sparse output only
+pays for channels that are sparse: in these frames the Bragg image above 0.5 ADU
+is 2 % of pixels (0.5 MB), but the noisy image above 200 ADU and the diffuse
+image above 0 are about 63 % of pixels. Store the Bragg image sparse, give the
+diffuse image a threshold (or leave it out), and keep the noisy image dense, or
+generate on the fly. Measure your own config.
 
 Per-frame warnings are not printed; their number is in the manifest and the
 distinct messages (numbers replaced by `#`) are counted at the end. Notes:

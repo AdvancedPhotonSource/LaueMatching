@@ -11,6 +11,41 @@ value of `laue_index/pipeline/_version.py`, which older provenance records wrote
 0.7.2) records the package version and source/binary hashes instead.
 
 
+## laue-torch 0.3.1 (2026-12-03)
+
+Fixes from a review of 0.3.0:
+
+- `laue-simulate-batch` with several workers no longer hangs with very many
+  shards: after a failed shard write with thousands still queued (roughly a
+  million frames at the default `shard_size`) it exits with the error, and on
+  macOS more than 32765 shards no longer block the start.
+- An input file edited while a dataset is being made is now refused, including a
+  parameter file, and a symlinked input pointed somewhere else. Before, later
+  shards could use the new content under the old config.
+- `background: null` no longer crashes the batch command.
+- `{const: null}` or a non-finite constant (also written as text, `nan`, `inf`)
+  in the `dataset:` block is refused.
+- A half-written `dataset_config.json` gives a clear message, and `--overwrite`
+  works on it. The record is now written atomically.
+- Thermal diffuse scattering of a weighted `orientation_list`: samples are now
+  picked in proportion to their weight. Before, only the first `rays` samples
+  were used, so with a long list a heavily weighted row could be badly
+  under-weighted or left out. `rays: 1` draws a random wave vector instead of a
+  fixed one.
+- Thermal diffuse scattering of crystals whose orientations differ by more than
+  about 6 degrees (a wide `orientation_list`, spread or bend) lost some diffuse
+  reflections, a few percent of the diffuse intensity in a test case and more
+  locally (also in 0.2.0 and 0.3.0). All candidate reflections are now traced
+  for such crystals, which is slower.
+- `detector.psf: null`, and an `image` point spread function without
+  `kernel_pixels_per_detector_pixel`, now give a clear error.
+- The dataset's identity includes the midas-hkls version, so folders made with
+  0.3.0 are refused for resume (finish them with 0.3.0, or use `--overwrite`).
+- Guide: throughput table re-measured on the released build; one-GPU rates are
+  lower than the 0.3.0 entry below states (shared mode 11 to 14 frames/s, not
+  about 20, on a busy host). New step-by-step guide
+  `manuals/laue/SIMULATE.md`.
+
 ## laue-torch 0.3.0 (2026-12-02)
 
 - **New: `laue-simulate-batch` for training datasets.** A `dataset:` block in the

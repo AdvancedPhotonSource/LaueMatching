@@ -355,6 +355,17 @@ Open `overlay.png`, and read the numbers against the chance level.
 - **Nothing matches better than chance:** check the geometry file belongs to the
   same run, the detector number, the material setting and the energy range.
 
+What this check does and does not show:
+
+- With a 3 px tolerance it does not see errors of about 1 px. If you need that,
+  look at the offsets of the matched spots too.
+- Detections smaller than 6 pixels are ignored on purpose: on a real detector
+  many of them are hot pixels. Without that cut the counts fall.
+- "Flipped: 0 matches" holds for the orientation you gave. An orientation
+  refitted to a flipped frame can match some spots, so index your frames in the
+  same layout you simulate.
+- On measured data it has been tried on one silicon (cubic) crystal only.
+
 This tests positions only. For intensities, simulate with your spectrum and
 compare ratios of well separated, unsaturated spots yourself.
 
@@ -552,7 +563,8 @@ small `batch_frames` to try it without a GPU.
 | warning that elastic constants imply a different Debye-Waller B | expected if `temperature_K` varies; otherwise match `B_iso` to your temperature, or set `tds.scale` |
 | warnings about `under-sampled` or `max_samples` | raise `sampling.max_samples` (slower), or accept grainier spots |
 | out of memory | lower `--batch-frames`, use fewer workers, or `bin` / a smaller detector |
-| the output folder is refused | the config changed: use a new folder, or `--overwrite` |
+| the output folder is refused | the config, an input file or the package version changed: use a new folder, or `--overwrite` |
+| `input files changed during the run` | an input file was edited while the dataset was being made; leave it alone and run again |
 | the reader says a shard is missing | rerun the same `laue-simulate-batch` command |
 | predicted spots do not match real ones | step 5: geometry file and detector number, image flips, material setting, energy range |
 | no diffraction in the frame, with a warning | no spot qualifies for `exposure.peak_counts_adu` (see the reference), or the energy range or geometry gives no reflections on the panel |

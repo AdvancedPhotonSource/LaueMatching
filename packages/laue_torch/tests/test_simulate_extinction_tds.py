@@ -424,3 +424,57 @@ def test_diffuse_node_preselection_loses_nothing(monkeypatch):
     _, every = run(cfg, seed=2, noise=False)
     assert every.info["tds"][0]["nodes"] > 5 * kept.info["tds"][0]["nodes"]
     assert np.allclose(kept.tds_adu, every.tds_adu, rtol=1e-4, atol=1e-5 * kept.tds_adu.max())      # float32 grids, other summation order
+
+
+def test_diffuse_scattering_follows_the_weights_of_a_long_orientation_list(tmp_path):
+    """Half the weight on one row, half spread over 5000 equal rows elsewhere:
+    the diffuse image must be half of each, with far fewer rays than rows."""
+    from midas_stress.orientation import euler_to_orient_mat
+
+    A = np.asarray(euler_to_orient_mat(np.radians([10.0, 20.0, 30.0]))).reshape(3, 3)
+    B = np.asarray(euler_to_orient_mat(np.radians([70.0, 55.0, 15.0]))).reshape(3, 3)
+    rows = np.vstack([np.r_[B.ravel(), 1e-4]] * 2500 + [np.r_[A.ravel(), 0.5]]
+                     + [np.r_[B.ravel(), 1e-4]] * 2500)
+    np.savetxt(tmp_path / "list.txt", rows)
+
+    def diffuse(crystal):
+        cfg = _tds_cfg(rays=1 << 11)
+        cfg["sampling"] = {"n_samples": 5001, "oversample": 1}
+        base = cfg["crystals"][0]
+        for key in ("orientation", "spread"):
+            base.pop(key, None)
+        base.update(crystal)
+        total = 0.0
+        for seed in range(4):
+            total = total + run(cfg, seed=seed, noise=False)[1].tds_adu.astype(np.float64)
+        return total.ravel()
+
+    cfg_scale = {"orientation": {"matrix": A.ravel().tolist()}}
+    a = diffuse(cfg_scale)
+    b = diffuse({"orientation": {"matrix": B.ravel().tolist()}})
+    both = diffuse({"orientation_list": str(tmp_path / "list.txt")})
+    fit = np.linalg.lstsq(np.stack([a, b], 1), both, rcond=None)[0]
+    assert fit[0] / fit.sum() == pytest.approx(0.5, abs=0.12), fit
+
+
+def test_diffuse_node_preselection_loses_nothing_for_widely_spread_lists(tmp_path, monkeypatch):
+    """A weight-0 row far from the others only widens the search: it must not
+    change which diffuse intensity is found."""
+    from midas_stress.orientation import euler_to_orient_mat
+
+    from laue_torch.simulate.engine import Simulator as Sim
+
+    rows = [([200.0, 80.0, 120.0], 0.55), ([10.0, 20.0, 30.0], 0.45), ([70.0, 55.0, 15.0], 0.0)]
+    np.savetxt(tmp_path / "list.txt", np.vstack(
+        [np.r_[np.asarray(euler_to_orient_mat(np.radians(e))).ravel(), w] for e, w in rows]))
+    cfg = _tds_cfg(rays=1 << 11)
+    for key in ("orientation", "spread"):
+        cfg["crystals"][0].pop(key, None)
+    cfg["crystals"][0]["orientation_list"] = str(tmp_path / "list.txt")
+    cfg["sampling"] = {"n_samples": 300, "oversample": 1}
+    _, kept = run(cfg, seed=0, noise=False)
+    monkeypatch.setattr(Sim, "_diffuse_nodes",
+                        lambda self, c, hk, B0, spec, s, q: torch.arange(hk.shape[0]))
+    _, every = run(cfg, seed=0, noise=False)
+    assert float(kept.tds_adu.sum()) == pytest.approx(float(every.tds_adu.sum()), rel=1e-4)
+    assert np.allclose(kept.tds_adu, every.tds_adu, rtol=1e-3, atol=1e-4 * every.tds_adu.max())

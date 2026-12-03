@@ -49,6 +49,14 @@ def compile_dist(spec, where: str) -> Callable[[np.random.Generator], Any]:
                          f"choice (p only with choice); got {sorted(spec)}")
     kind, val = kinds[0], spec[kinds[0]]
     if kind == "const":
+        number = val
+        if isinstance(val, str):                    # YAML reads a bare nan or inf as text
+            try:
+                number = float(val)
+            except ValueError:
+                pass
+        if val is None or (isinstance(number, float) and not math.isfinite(number)):
+            raise ValueError(f"{where}.const needs a finite value, got {val!r}")
         return lambda rng, v=val: v
     if kind == "choice":
         if not isinstance(val, list) or not val:
